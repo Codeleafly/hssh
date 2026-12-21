@@ -245,6 +245,9 @@ func (a *App) runHost(argv []string) int {
 	if f.Has("readonly") {
 		cfg.ReadOnly = f.Bool("readonly")
 	}
+	if f.Has("enable-metrics") {
+		cfg.EnableMetrics = f.Bool("enable-metrics")
+	}
 	if f.Has("max-upload-size") {
 		n, err := config.ParseSize(f.String("max-upload-size", ""))
 		if err != nil {
@@ -1011,6 +1014,7 @@ func (a *App) printHelp() {
 	p.Field("--host-key", "Ed25519 host key file (default ~/.hssh/host_ed25519_key)")
 	p.Field("--audit-log", "tamper-evident audit JSONL file (default ~/.hssh/audit.jsonl)")
 	p.Field("--readonly", "read-only mode (blocks shell, exec, file writes, forward, kill)")
+	p.Field("--enable-metrics", "allow unauthenticated remote access to /metrics, /api/metrics, /dashboard")
 	p.Field("--disable-exec / --disable-fileops / --disable-forward", "disable optional subsystems")
 	p.Field("--max-upload-size", "max single-file upload/download size, e.g. 64M")
 	p.Field("--rate-limit", "per-IP connection rate limit per minute (0 = disabled)")
@@ -1089,6 +1093,7 @@ func (a *App) printHostHelp() {
 	p.Field("--host-key", "Ed25519 host key file (default ~/.hssh/host_ed25519_key)")
 	p.Field("--audit-log", "tamper-evident audit JSONL file (default ~/.hssh/audit.jsonl)")
 	p.Field("--readonly", "read-only mode (blocks shell, exec, file writes, forward, kill)")
+	p.Field("--enable-metrics", "allow unauthenticated remote access to /metrics, /api/metrics, /dashboard")
 	p.Field("--disable-exec / --disable-fileops / --disable-forward", "disable optional subsystems")
 	p.Field("--max-upload-size", "max single-file upload/download size, e.g. 64M")
 	p.Field("--rate-limit", "per-IP connection rate limit per minute (0 = disabled)")

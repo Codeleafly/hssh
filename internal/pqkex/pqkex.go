@@ -8,7 +8,9 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"hash"
 )
 
 // Algorithm is the negotiated hybrid key-exchange identifier.
@@ -32,6 +34,30 @@ type Initiator struct {
 	mlkemPriv *mlkem.DecapsulationKey768
 }
 
+func writeLP(h hash.Hash, b []byte) {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(b)
+}
+
+// combineSecrets derives a 32-byte hybrid shared secret from both classical
+// and PQ secrets, binding the full handshake transcript with length-prefixed
+// encoding.
+func combineSecrets(xSecret, pqSecret, initX, respX, mlkemEK, ciphertext []byte) [32]byte {
+	h := sha256.New()
+	writeLP(h, []byte(Algorithm))
+	writeLP(h, xSecret)
+	writeLP(h, pqSecret)
+	writeLP(h, initX)
+	writeLP(h, respX)
+	writeLP(h, mlkemEK)
+	writeLP(h, ciphertext)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 // NewInitiator generates fresh ephemeral X25519 and ML-KEM-768 keypairs.
 func NewInitiator() (*Initiator, PublicBundle, error) {
 	ep, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -49,17 +75,6 @@ func NewInitiator() (*Initiator, PublicBundle, error) {
 		X25519: ep.PublicKey().Bytes(),
 		MLKEM:  mp.EncapsulationKey().Bytes(),
 	}, nil
-}
-
-// Combine derives a 32-byte hybrid shared secret from both classical and PQ secrets.
-func combineSecrets(xSecret, pqSecret []byte) [32]byte {
-	h := sha256.New()
-	_, _ = h.Write([]byte(Algorithm))
-	_, _ = h.Write(xSecret)
-	_, _ = h.Write(pqSecret)
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
 }
 
 // Encapsulate produces the responder's hybrid response and 32-byte shared secret.
@@ -85,10 +100,11 @@ func Encapsulate(peer PublicBundle) (Response, [32]byte, error) {
 		return Response{}, [32]byte{}, err
 	}
 	pqSecret, ct := ek.Encapsulate()
-	return Response{
+	resp := Response{
 		X25519:     myX.PublicKey().Bytes(),
 		Ciphertext: ct,
-	}, combineSecrets(xSecret, pqSecret), nil
+	}
+	return resp, combineSecrets(xSecret, pqSecret, peer.X25519, resp.X25519, peer.MLKEM, ct), nil
 }
 
 // Decapsulate completes the handshake on the initiator side.
@@ -105,5 +121,12 @@ func (i *Initiator) Decapsulate(resp Response) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return combineSecrets(xSecret, pqSecret), nil
+	return combineSecrets(
+		xSecret,
+		pqSecret,
+		i.ecdhPriv.PublicKey().Bytes(),
+		resp.X25519,
+		i.mlkemPriv.EncapsulationKey().Bytes(),
+		resp.Ciphertext,
+	), nil
 }

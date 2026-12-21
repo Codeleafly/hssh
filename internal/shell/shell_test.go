@@ -137,6 +137,44 @@ func TestEnvBool(t *testing.T) {
 	}
 }
 
+func TestFilterClientEnv(t *testing.T) {
+	in := map[string]string{
+		"APP_MODE":       "dev",
+		"MY_VAR_1":       "ok",
+		"LD_PRELOAD":     "/evil.so",
+		"ld_preload":     "/evil-lower.so",
+		"DYLD_INSERT":    "/evil.dylib",
+		"PATH":           "/tmp/evil",
+		"path":           "/tmp/evil-lower",
+		"PWD":            "/tmp/fake-cwd",
+		"OLDPWD":         "/tmp/fake-oldcwd",
+		"IFS":            ":",
+		"BASH_ENV":       "/tmp/rc",
+		"PROMPT_COMMAND": "id",
+		"SHELLOPTS":      "xtrace",
+		"BASHOPTS":       "extdebug",
+		"TMPDIR":         "/tmp/bad",
+		"HSSH_PASSWORD":  "secret",
+		"NGROK_TOKEN":    "tok",
+		"CLOUDFLARE_KEY": "cf",
+		"ZROK_TOKEN":     "zk",
+		"GCONV_PATH":     "/tmp",
+		"HOSTALIASES":    "/tmp",
+		"LOCALDOMAIN":    "evil",
+		"RES_OPTIONS":    "debug",
+		"1INVALID":       "no",
+		"BAD-KEY":        "no",
+		"NULL_VAL":       "a\x00b",
+	}
+	allowed, rejected := FilterClientEnv(in)
+	if len(allowed) != 2 || allowed["APP_MODE"] != "dev" || allowed["MY_VAR_1"] != "ok" {
+		t.Fatalf("unexpected allowed env: %+v", allowed)
+	}
+	if len(rejected) != len(in)-2 {
+		t.Fatalf("rejected count = %d, want %d (%v)", len(rejected), len(in)-2, rejected)
+	}
+}
+
 // pickShellPath finds an absolute path to a shell for the override test.
 func pickShellPath(t *testing.T) string {
 	t.Helper()

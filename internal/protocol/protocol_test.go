@@ -211,3 +211,42 @@ func TestVersionConstants(t *testing.T) {
 		t.Fatalf("version number mismatch: %d", VersionNumber)
 	}
 }
+
+func TestEncodeControlOpCodesAndRawHelper(t *testing.T) {
+	msgs := []struct {
+		msg  any
+		want OpCode
+	}{
+		{&HelloMsg{Type: "hello", Protocol: Version}, MessageHello},
+		{&PingMsg{Type: "ping", Seq: 7}, MessagePing},
+		{&FileRequestMsg{Type: "file_request", ID: "1", Op: "list"}, MessageFileRequest},
+		{&RPCRequestMsg{Type: "rpc_request", ID: "2", Method: "system.info"}, MessageRPCRequest},
+		{&ErrorMsg{Type: "error", Code: ErrCodeAuth, Message: "denied"}, MessageError},
+		{map[string]any{"type": "unknown_future"}, MessageError},
+	}
+	for _, tc := range msgs {
+		b, err := EncodeControl(tc.msg)
+		if err != nil {
+			t.Fatalf("EncodeControl(%T): %v", tc.msg, err)
+		}
+		f, err := Decode(b)
+		if err != nil {
+			t.Fatalf("Decode(%T): %v", tc.msg, err)
+		}
+		if f.Op != tc.want {
+			t.Errorf("EncodeControl(%T) op = %s, want %s", tc.msg, f.Op, tc.want)
+		}
+		if got := opForRaw(f.Data); got != tc.want {
+			t.Errorf("opForRaw(%T) = %s, want %s", tc.msg, got, tc.want)
+		}
+	}
+}
+
+func BenchmarkEncodeControl(b *testing.B) {
+	msg := &PingMsg{Type: "ping", Seq: 42, TS: 123456789}
+	for i := 0; i < b.N; i++ {
+		if _, err := EncodeControl(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

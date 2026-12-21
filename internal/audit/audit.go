@@ -43,15 +43,21 @@ func Open(path string) (*Logger, error) {
 	if f, err := os.Open(path); err == nil {
 		defer f.Close()
 		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64<<10), maxAuditLineBytes)
 		for sc.Scan() {
 			var ev Event
 			if json.Unmarshal(sc.Bytes(), &ev) == nil && ev.Hash != "" {
 				l.last = ev.Hash
 			}
 		}
+		if err := sc.Err(); err != nil {
+			return nil, fmt.Errorf("audit: scan %s: %w", path, err)
+		}
 	}
 	return l, nil
 }
+
+const maxAuditLineBytes = 4 << 20 // 4 MiB
 
 func computeHash(ev Event) string {
 	ev.Hash = ""
@@ -100,6 +106,7 @@ func VerifyChain(path string) (int, error) {
 	prev := "genesis"
 	count := 0
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), maxAuditLineBytes)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {

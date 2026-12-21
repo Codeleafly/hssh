@@ -46,28 +46,43 @@ func newWSSink(conn *wsx.Conn, maxFrame int64) *wsSink {
 	return s
 }
 
-// WriteOutput queues raw terminal bytes. Terminal data is already framed by the
-// protocol, so nothing here re-encodes it.
-func (s *wsSink) WriteOutput(payload []byte) error {
+// WriteOutput queues a framed terminal output message ([opcode][payload...]).
+// If it exceeds maxFrame, the payload is split and each chunk is re-framed with
+// the opcode byte so no chunk loses its PayloadOutput header.
+func (s *wsSink) WriteOutput(frame []byte) error {
 	if s.stopped.Load() {
 		return errClientGone
 	}
-	if int64(len(payload)) > s.maxFrame {
-		// Split rather than drop: a partial frame is still a partial frame the
-		// client can use, and losing bytes would corrupt the screen.
-		const maxChunk = 64 << 10
-		for off := 0; off < len(payload); off += maxChunk {
-			end := off + maxChunk
+	if int64(len(frame)) > s.maxFrame {
+		// Split payload (preserving the leading opcode byte on every chunk)
+		// rather than dropping bytes or stripping the opcode on chunk 2+.
+		op := protocol.PayloadOutput
+		payload := frame
+		if len(frame) > 0 && protocol.OpCode(frame[0]).IsPayload() {
+			op = protocol.OpCode(frame[0])
+			payload = frame[1:]
+		}
+		if s.maxFrame <= 1 {
+			return protocol.ErrFrameTooBig
+		}
+		maxChunk := int64(64 << 10)
+		if s.maxFrame-1 < maxChunk {
+			maxChunk = s.maxFrame - 1
+		}
+		step := int(maxChunk)
+		for off := 0; off < len(payload); off += step {
+			end := off + step
 			if end > len(payload) {
 				end = len(payload)
 			}
-			if err := s.enqueue(payload[off:end]); err != nil {
+			chunk := protocol.EncodePayload(op, payload[off:end])
+			if err := s.enqueue(chunk); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return s.enqueue(payload)
+	return s.enqueue(frame)
 }
 
 func (s *wsSink) enqueue(b []byte) error {

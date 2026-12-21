@@ -321,7 +321,9 @@ func (s *TerminalSession) writePump() {
 					logging.F("session", shortID(s.id)),
 					logging.F("reason", err.Error()),
 				)
-				s.Close()
+				// Close asynchronously: Close waits on writerWG, which includes
+				// this writePump goroutine.
+				go s.Close()
 				return
 			}
 		}

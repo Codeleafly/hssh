@@ -76,9 +76,9 @@ Window resizes are forwarded automatically.
 | `hssh connect <target>` | Open an interactive remote PTY shell (`connect=<url>` also supported) |
 | `hssh sessions [target]` | List live terminal sessions (default `http://localhost:8080`) |
 | `hssh kill <target> <session-id>` | Terminate a remote session by full ID or unique prefix via RPC `sessions.kill` |
-| `hssh info <target>` | Show host status, host key fingerprint, auth used, RPC `system.info`, and `/api/metrics` |
+| `hssh info <target>` | Show host status, host key fingerprint, auth used, RPC `system.info`, and `/api/metrics` (credentials sent only over HTTPS or loopback HTTP) |
 | `hssh diag <target>` | Run connection diagnostics: DNS, TCP RTT, TLS cert/version, `/health` + WS handshake latency, host key fp |
-| `hssh exec <target> <cmd...>` | Run a non-interactive remote command with separate stdout/stderr and exit code (`--cwd`, `--exec-timeout`) |
+| `hssh exec <target> <cmd...>` | Run a non-interactive remote command with separate stdout/stderr and exit code (`--cwd`, `--exec-timeout`; remote flags like `ls -la` work without `--`) |
 | `hssh ls <target> [remote-path]` | List a remote directory |
 | `hssh stat <target> <remote-path>` | Show metadata for a remote file or directory |
 | `hssh mkdir <target> <remote-path>` | Create a remote directory (including parents) |
@@ -131,6 +131,7 @@ Window resizes are forwarded automatically.
 | `--host-key` | `~/.hssh/host_ed25519_key` | Ed25519 host identity private key (auto-created if missing) |
 | `--audit-log` | `~/.hssh/audit.jsonl` | Append-only SHA-256 hash-chained JSONL audit log |
 | `--readonly` | false | Enforce RBAC `readonly` role (blocks shell, exec, file writes, forward, kill) |
+| `--enable-metrics` | false | Allow unauthenticated remote access to `/metrics`, `/api/metrics`, and `/dashboard` |
 | `--disable-exec` | false | Disable remote command execution (`hssh exec`) |
 | `--disable-fileops` | false | Disable file operations and transfers |
 | `--disable-forward` | false | Disable local/remote/dynamic port forwarding |
@@ -214,8 +215,8 @@ end
 | `GET /` | Friendly JSON index and usage hint (never lists sessions) |
 | `GET /health` (alias `/version`, `/api/status`) | Discovery JSON: `name`, `version`, `protocol`, `websocket`, `tls`, `auth`, `uptime_seconds`, `endpoints` |
 | `GET /connect` | WebSocket upgrade endpoint (subprotocol `hssh.v1`, validated before hijack) |
-| `GET /metrics` (alias `/api/metrics`) | Runtime JSON metrics (uptime, total connections, goroutines, heap/sys bytes, GC count, Go/OS/arch) |
-| `GET /dashboard` | Self-contained HTML status dashboard (strict CSP, safe DOM rendering via `textContent`) |
+| `GET /metrics` (alias `/api/metrics`) | Runtime JSON metrics (gated by host auth over TLS/loopback, loopback-only when auth is `none`/`pubkey`, or public with `--enable-metrics`) |
+| `GET /dashboard` | Self-contained HTML status dashboard (strict CSP, safe DOM rendering via `textContent`; same auth/loopback gating as `/metrics`) |
 
 ## Environment Variables
 
@@ -239,7 +240,7 @@ JSON host config keys: `host`, `port`, `shell`, `workdir`, `password`, `token`,
 `log_level`, `idle_timeout`, `session_timeout`, `heartbeat`, `public`/`tunnel`,
 `tunnel_token`/`public_token`, `tcp_addr`, `authorized_keys`, `host_key`,
 `audit_log`, `disable_exec`, `disable_fileops`, `disable_forward`, `readonly`,
-`max_upload_size`, `rate_limit`. Unknown keys are an error.
+`enable_metrics`, `max_upload_size`, `rate_limit`. Unknown keys are an error.
 
 ## Disk Layout — single `~/.hssh` home
 
@@ -262,13 +263,17 @@ Everything HSSH stores lives under `$HSSH_DIR` (default `~/.hssh`):
 
 ## Security Model
 
-- Credentials travel only over TLS on both WebSocket and native TCP listeners. Plaintext credentials over `http`/`ws`/raw TCP are refused by both client and server.
-- Fail-closed defaults: no-auth mode requires explicit `--allow-unauthenticated`, unknown flags/config keys are errors, unknown RBAC roles are denied, invalid `StrictHostKeyChecking` values fail closed, and symlink/traversal escapes are blocked on both server (`fileops.Store.Resolve`) and client (`FileGetDir`).
+- Credentials travel only over TLS on both WebSocket and native TCP listeners. Plaintext credentials over `http`/`ws`/raw TCP are refused by both client and server. `hssh info` also sends Bearer/Basic credentials for `/api/metrics` only over HTTPS or loopback HTTP (converting `ws://`/`wss://` targets automatically).
+- Ed25519 public-key challenge-response never transmits a private key or secret, so authentication can succeed over plain HTTP/WS, **but all post-auth PTY, exec, and file traffic is plaintext**; the host logs a warning whenever pubkey auth completes without TLS.
+- `/metrics`, `/api/metrics`, and `/dashboard` are gated by default: when `token` or `password` auth is configured they require matching Bearer/Basic auth over TLS or loopback (never trusting `X-Forwarded-For`); when auth is `none` or `pubkey` they allow direct loopback peers only unless `--enable-metrics` (`"enable_metrics": true`) is explicitly set.
+- Remote `exec` builds its child environment from the allowlist `shell.DefaultEnv` (never leaking host `HSSH_*`, `NGROK_*`, etc.) and filters client-supplied keys via `shell.FilterClientEnv` (case-insensitively blocking dynamic linker vars, `PATH`, `PWD`/`OLDPWD`, shell injection vars, and secret prefixes).
+- Introspection (`hssh sessions`) and extension connections (`exec`, file ops, `forward`, `rpc`) do not allocate a PTY or consume a `--max-sessions` slot (when the host is already at `--max-sessions`, new `/connect` upgrades are still rejected with HTTP 503).
+- Fail-closed defaults: no-auth mode requires explicit `--allow-unauthenticated`, unknown flags/config keys and JSON type mismatches are errors, unknown RBAC roles are denied, invalid `StrictHostKeyChecking` values fail closed, and symlink/traversal escapes are blocked on both server (`fileops.Store.Resolve`) and client (`FileGetDir`).
 - Native TCP listener (`--tcp-addr`) enforces rate limiting, idle read deadline, malformed-frame limit, and requires authentication before dispatching RPC whenever host auth is enabled.
 - Session resume requires `--allow-resume`, fresh authentication, matching client IP, and a valid 32-char lowercase hex session ID.
 - HTTP responses send `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, strict CSP, and no CORS headers. `Origin` is checked against `Host` on WebSocket upgrades.
-- Control frames are hard-capped at `1 MiB` (`protocol.MaxControlFrame`). Delta reconstruction enforces `MaxFileBytes` to prevent amplification DoS.
-- Logs redact secrets by key name and `password=`/`token=` patterns. In-memory agent (`internal/sshagent`) zeroes private keys on unload/clear/expiry/exhaustion.
+- Control frames are hard-capped at `1 MiB` (`protocol.MaxControlFrame`). Delta reconstruction streams directly to a temp file (`ApplyDeltaFile`), requires a non-empty matching SHA-256 digest, and enforces `MaxFileBytes` to prevent amplification DoS.
+- Logs redact secrets by key name and `password=`/`token=` patterns. Audit logs record the real actor identity (client IP plus Ed25519 fingerprint when applicable). In-memory agent (`internal/sshagent`) zeroes private keys on unload/clear/expiry/exhaustion.
 
 ## Protocol (HSSH/1, summary)
 

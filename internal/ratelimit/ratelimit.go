@@ -3,6 +3,7 @@
 package ratelimit
 
 import (
+	"container/list"
 	"net"
 	"strings"
 	"sync"
@@ -26,12 +27,14 @@ type Config struct {
 }
 
 type bucket struct {
+	key      string
 	tokens   float64
 	lastRef  time.Time
 	lastSeen time.Time
+	elem     *list.Element
 }
 
-// Limiter enforces per-key token-bucket limits.
+// Limiter enforces per-key token-bucket limits with bounded LRU eviction.
 type Limiter struct {
 	cfg     Config
 	rateSec float64
@@ -40,6 +43,7 @@ type Limiter struct {
 
 	mu      sync.Mutex
 	buckets map[string]*bucket
+	order   *list.List // front = most recently used, back = least recently used
 }
 
 // New creates a Limiter. When RatePerMinute <= 0, Allow always returns true.
@@ -71,6 +75,7 @@ func New(cfg Config) *Limiter {
 		burst:   float64(burst),
 		nowFn:   nowFn,
 		buckets: make(map[string]*bucket),
+		order:   list.New(),
 	}
 }
 
@@ -108,17 +113,18 @@ func (l *Limiter) AllowN(key string, n int) bool {
 	b, ok := l.buckets[k]
 	if !ok {
 		if len(l.buckets) >= l.cfg.MaxKeys {
-			l.evictLocked(now)
+			l.evictExpiredLocked(now)
 		}
 		if len(l.buckets) >= l.cfg.MaxKeys {
-			// Bounded fail-safe: reject unknown flood keys when table is full.
-			return false
+			l.evictLRULocked()
 		}
 		b = &bucket{
+			key:      k,
 			tokens:   l.burst,
 			lastRef:  now,
 			lastSeen: now,
 		}
+		b.elem = l.order.PushFront(b)
 		l.buckets[k] = b
 	} else {
 		elapsed := now.Sub(b.lastRef).Seconds()
@@ -130,6 +136,7 @@ func (l *Limiter) AllowN(key string, n int) bool {
 			b.lastRef = now
 		}
 		b.lastSeen = now
+		l.order.MoveToFront(b.elem)
 	}
 
 	cost := float64(n)
@@ -155,17 +162,22 @@ func (l *Limiter) Penalize(key string, n int) {
 	b, ok := l.buckets[k]
 	if !ok {
 		if len(l.buckets) >= l.cfg.MaxKeys {
-			l.evictLocked(now)
+			l.evictExpiredLocked(now)
 		}
 		if len(l.buckets) >= l.cfg.MaxKeys {
-			return
+			l.evictLRULocked()
 		}
 		b = &bucket{
+			key:      k,
 			tokens:   l.burst,
 			lastRef:  now,
 			lastSeen: now,
 		}
+		b.elem = l.order.PushFront(b)
 		l.buckets[k] = b
+	} else {
+		b.lastSeen = now
+		l.order.MoveToFront(b.elem)
 	}
 	b.tokens -= float64(n)
 	if b.tokens < 0 {
@@ -184,11 +196,39 @@ func (l *Limiter) Len() int {
 	return len(l.buckets)
 }
 
-func (l *Limiter) evictLocked(now time.Time) {
+func (l *Limiter) evictExpiredLocked(now time.Time) {
 	cutoff := now.Add(-l.cfg.EntryTTL)
-	for k, b := range l.buckets {
-		if b.lastSeen.Before(cutoff) {
-			delete(l.buckets, k)
+	for el := l.order.Back(); el != nil; {
+		prev := el.Prev()
+		b := el.Value.(*bucket)
+		if !b.lastSeen.Before(cutoff) {
+			break
 		}
+		l.order.Remove(el)
+		delete(l.buckets, b.key)
+		el = prev
 	}
+}
+
+// evictLRULocked drops one entry from the LRU tail so spoofed floods cannot
+// permanently lock out new legitimate clients. It scans a small window from
+// the tail to avoid evicting recently penalized keys when unpenalized entries
+// are available.
+func (l *Limiter) evictLRULocked() {
+	const scanWindow = 32
+	victim := l.order.Back()
+	if victim == nil {
+		return
+	}
+	el := victim
+	for i := 0; i < scanWindow && el != nil; i++ {
+		if el.Value.(*bucket).tokens >= 1 {
+			victim = el
+			break
+		}
+		el = el.Prev()
+	}
+	b := victim.Value.(*bucket)
+	l.order.Remove(victim)
+	delete(l.buckets, b.key)
 }

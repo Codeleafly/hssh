@@ -348,6 +348,33 @@ func (a *App) runKill(argv []string) int {
 	return 0
 }
 
+// httpBaseURL converts ws:// and wss:// URLs into http:// and https:// URLs
+// so HTTP discovery/metrics calls work with WebSocket targets.
+func httpBaseURL(raw string) string {
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(lower, "ws://"):
+		return "http://" + raw[len("ws://"):]
+	case strings.HasPrefix(lower, "wss://"):
+		return "https://" + raw[len("wss://"):]
+	default:
+		return raw
+	}
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // runInfo displays host status, runtime metrics, and RPC system.info.
 func (a *App) runInfo(argv []string) int {
 	f, err := Parse(argv, connectFlags)
@@ -391,8 +418,10 @@ func (a *App) runInfo(argv []string) int {
 	}
 
 	resolvedURL, aliasEntry := resolveTargetWithProfiles(target)
+	metricsBase := httpBaseURL(resolvedURL)
+	isHTTPS := strings.HasPrefix(strings.ToLower(metricsBase), "https://")
 	hc := &http.Client{Timeout: 5 * time.Second}
-	if strings.HasPrefix(strings.ToLower(resolvedURL), "https://") {
+	if isHTTPS {
 		tlsCfg := &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: f.Bool("insecure"),
@@ -412,21 +441,33 @@ func (a *App) runInfo(argv []string) int {
 		}
 		hc.Transport = &http.Transport{TLSClientConfig: tlsCfg}
 	}
-	if mr, merr := hc.Get(strings.TrimSuffix(resolvedURL, "/") + "/api/metrics"); merr == nil {
-		defer mr.Body.Close()
-		var metrics map[string]any
-		if b, rerr := io.ReadAll(io.LimitReader(mr.Body, 64<<10)); rerr == nil && json.Unmarshal(b, &metrics) == nil {
-			if u, ok := metrics["uptime_seconds"].(float64); ok {
-				p.Field("uptime", humanDuration(time.Duration(u)*time.Second))
-			}
-			if g, ok := metrics["goroutines"].(float64); ok {
-				p.Field("goroutines", fmt.Sprintf("%.0f", g))
-			}
-			if h, ok := metrics["heap_alloc_bytes"].(float64); ok {
-				p.Field("heap alloc", formatBytes(int64(h)))
-			}
-			if c, ok := metrics["connections_total"].(float64); ok {
-				p.Field("connections total", fmt.Sprintf("%.0f", c))
+	mreq, mreqErr := http.NewRequest(http.MethodGet, strings.TrimSuffix(metricsBase, "/")+"/api/metrics", nil)
+	if mreqErr == nil && (isHTTPS || isLoopbackBaseURL(metricsBase)) {
+		if tok := f.String("token", os.Getenv("HSSH_TOKEN")); tok != "" {
+			mreq.Header.Set("Authorization", "Bearer "+tok)
+		} else if pw := f.String("password", os.Getenv("HSSH_PASSWORD")); pw != "" {
+			mreq.SetBasicAuth("hssh", pw)
+		}
+	}
+	if mreqErr == nil {
+		if mr, merr := hc.Do(mreq); merr == nil {
+			defer mr.Body.Close()
+			if mr.StatusCode == http.StatusOK {
+				var metrics map[string]any
+				if b, rerr := io.ReadAll(io.LimitReader(mr.Body, 64<<10)); rerr == nil && json.Unmarshal(b, &metrics) == nil {
+					if u, ok := metrics["uptime_seconds"].(float64); ok {
+						p.Field("uptime", humanDuration(time.Duration(u)*time.Second))
+					}
+					if g, ok := metrics["goroutines"].(float64); ok {
+						p.Field("goroutines", fmt.Sprintf("%.0f", g))
+					}
+					if h, ok := metrics["heap_alloc_bytes"].(float64); ok {
+						p.Field("heap alloc", formatBytes(int64(h)))
+					}
+					if c, ok := metrics["connections_total"].(float64); ok {
+						p.Field("connections total", fmt.Sprintf("%.0f", c))
+					}
+				}
 			}
 		}
 	}

@@ -128,3 +128,64 @@ func TestKnownHostsConfigProfileAndReplayCLI(t *testing.T) {
 		t.Fatalf("unexpected replay-verify output: %s", out.String())
 	}
 }
+
+func TestParseStopAfterForExec(t *testing.T) {
+	spec := connectFlags.Merge(FlagSpec{Values: []string{"cwd", "exec-timeout"}})
+	stopWhen := func(f *Flags) bool {
+		need := 2
+		if f.Has("url") || f.Has("server") {
+			need = 1
+		}
+		return len(f.Args()) >= need
+	}
+
+	// `hssh exec http://host:8080 ls -la` without `--`
+	f, err := ParseStopAfter([]string{"http://host:8080", "ls", "-la", "--color=always"}, spec, stopWhen)
+	if err != nil {
+		t.Fatalf("ParseStopAfter failed: %v", err)
+	}
+	args := f.Args()
+	if len(args) != 4 || args[0] != "http://host:8080" || args[1] != "ls" || args[2] != "-la" || args[3] != "--color=always" {
+		t.Fatalf("unexpected args: %v", args)
+	}
+
+	// HSSH flags between <target> and <command> still parse.
+	f2, err := ParseStopAfter([]string{"http://host:8080", "--cwd", "/tmp", "ls", "-la"}, spec, stopWhen)
+	if err != nil {
+		t.Fatalf("ParseStopAfter with --cwd failed: %v", err)
+	}
+	if f2.String("cwd", "") != "/tmp" {
+		t.Fatalf("cwd = %q, want /tmp", f2.String("cwd", ""))
+	}
+	if got := f2.Args(); len(got) != 3 || got[1] != "ls" || got[2] != "-la" {
+		t.Fatalf("unexpected args: %v", got)
+	}
+
+	// With --url, command is arg 0 and `-la` passes straight through.
+	f3, err := ParseStopAfter([]string{"--url=http://host:8080", "ls", "-la"}, spec, stopWhen)
+	if err != nil {
+		t.Fatalf("ParseStopAfter with --url failed: %v", err)
+	}
+	if f3.String("url", "") != "http://host:8080" {
+		t.Fatalf("url = %q", f3.String("url", ""))
+	}
+	if got := f3.Args(); len(got) != 2 || got[0] != "ls" || got[1] != "-la" {
+		t.Fatalf("unexpected args: %v", got)
+	}
+}
+
+func TestHTTPBaseURL(t *testing.T) {
+	cases := map[string]string{
+		"ws://127.0.0.1:8080":  "http://127.0.0.1:8080",
+		"WS://example.com:80":  "http://example.com:80",
+		"wss://example.com":    "https://example.com",
+		"WSS://[::1]:8443/p":   "https://[::1]:8443/p",
+		"http://127.0.0.1:80":  "http://127.0.0.1:80",
+		"https://example.com":  "https://example.com",
+	}
+	for in, want := range cases {
+		if got := httpBaseURL(in); got != want {
+			t.Errorf("httpBaseURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

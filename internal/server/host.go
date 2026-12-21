@@ -34,6 +34,19 @@ import (
 	"github.com/hssh/hssh/internal/wsx"
 )
 
+type rpcActorKey struct{}
+
+func withRPCActor(ctx context.Context, actor string) context.Context {
+	return context.WithValue(ctx, rpcActorKey{}, actor)
+}
+
+func rpcActor(ctx context.Context) string {
+	if v, ok := ctx.Value(rpcActorKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "unknown"
+}
+
 func (h *Host) recordAudit(action, actor, target string, ok bool) {
 	if h.auditLog == nil {
 		return
@@ -94,7 +107,7 @@ func (h *Host) newRPCRegistry() *rpc.Registry {
 	reg.Register("sessions.list", func(_ context.Context, _ json.RawMessage) (any, error) {
 		return h.mgr.List(), nil
 	})
-	reg.Register("sessions.kill", func(_ context.Context, raw json.RawMessage) (any, error) {
+	reg.Register("sessions.kill", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var p struct {
 			ID string `json:"id"`
 		}
@@ -122,7 +135,7 @@ func (h *Host) newRPCRegistry() *rpc.Registry {
 			}
 		}
 		h.closeSession(targetID, "killed via rpc")
-		h.recordAudit("sessions_kill", "client", targetID, true)
+		h.recordAudit("sessions_kill", rpcActor(ctx), targetID, true)
 		return map[string]any{"killed": true, "id": targetID}, nil
 	})
 	reg.Register("audit.verify", func(_ context.Context, _ json.RawMessage) (any, error) {

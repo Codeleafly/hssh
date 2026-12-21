@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/hssh/hssh/internal/protocol"
 	"github.com/hssh/hssh/internal/rbac"
 	"github.com/hssh/hssh/internal/rpc"
+	"github.com/hssh/hssh/internal/shell"
 	"github.com/hssh/hssh/internal/wsx"
 )
 
@@ -30,6 +32,7 @@ var errExtHandled = errors.New("extension session handled")
 type extState struct {
 	mu      sync.Mutex
 	closed  bool
+	actor   string
 	uploads map[string]*pendingUpload
 	cancels map[string]context.CancelFunc
 	streams map[uint32]net.Conn
@@ -48,7 +51,14 @@ type pendingUpload struct {
 	written  int64
 }
 
-func newExtState(root string, maxUploadBytes int64) *extState {
+func (e *extState) auditActor() string {
+	if e != nil && e.actor != "" {
+		return e.actor
+	}
+	return "unknown"
+}
+
+func newExtState(root string, maxUploadBytes int64, actor string) *extState {
 	st, err := fileops.NewStore(root)
 	if err != nil {
 		st = &fileops.Store{Root: root, MaxFileBytes: fileops.DefaultMaxFileBytes}
@@ -57,6 +67,7 @@ func newExtState(root string, maxUploadBytes int64) *extState {
 		st.MaxFileBytes = maxUploadBytes
 	}
 	return &extState{
+		actor:   actor,
 		uploads: make(map[string]*pendingUpload),
 		cancels: make(map[string]context.CancelFunc),
 		streams: make(map[uint32]net.Conn),
@@ -112,9 +123,9 @@ func (h *Host) extRoot() string {
 
 // serveExtensionSession runs a non-PTY session for exec, fileops, or port
 // forwarding starting from the already-read first frame.
-func (h *Host) serveExtensionSession(conn *wsx.Conn, first protocol.Frame, log *logging.Logger) error {
+func (h *Host) serveExtensionSession(conn *wsx.Conn, first protocol.Frame, actor string, log *logging.Logger) error {
 	_ = conn.ClearReadDeadline()
-	es := newExtState(h.extRoot(), h.cfg.MaxUploadSize)
+	es := newExtState(h.extRoot(), h.cfg.MaxUploadSize, actor)
 	defer es.closeAll()
 
 	if err := h.handleExtFrame(conn, es, first, log); err != nil {
@@ -226,12 +237,12 @@ func (h *Host) handleExtFrame(conn *wsx.Conn, es *extState, frame protocol.Frame
 func (h *Host) runExec(conn *wsx.Conn, es *extState, req *protocol.ExecRequestMsg, log *logging.Logger) {
 	if h.cfg.DisableExec {
 		_ = h.sendExt(conn, es, &protocol.ExecExitMsg{Type: "exec_exit", ID: req.ID, Code: 126, Error: "remote exec is disabled on this host"})
-		h.recordAudit("exec", "client", req.Command, false)
+		h.recordAudit("exec", es.auditActor(), req.Command, false)
 		return
 	}
 	if err := h.rbac.Check(h.activeRole(), rbac.PermExec); err != nil {
 		_ = h.sendExt(conn, es, &protocol.ExecExitMsg{Type: "exec_exit", ID: req.ID, Code: 126, Error: "exec denied in read-only mode"})
-		h.recordAudit("exec", "client", req.Command, false)
+		h.recordAudit("exec", es.auditActor(), req.Command, false)
 		return
 	}
 	if req.Command == "" {
@@ -280,10 +291,17 @@ func (h *Host) runExec(conn *wsx.Conn, es *extState, req *protocol.ExecRequestMs
 	} else {
 		cmd.Dir = h.extRoot()
 	}
-	cmd.Env = os.Environ()
-	for k, v := range req.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
+	safeEnv, rejectedEnv := shell.FilterClientEnv(req.Env)
+	if len(rejectedEnv) > 0 {
+		log.Warn("filtered disallowed client env keys from exec request",
+			logging.F("id", req.ID),
+			logging.F("keys", strings.Join(rejectedEnv, ",")))
 	}
+	if safeEnv == nil {
+		safeEnv = make(map[string]string, 1)
+	}
+	safeEnv["PWD"] = cmd.Dir
+	cmd.Env = shell.DefaultEnv(safeEnv)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -344,7 +362,7 @@ func (h *Host) runExec(conn *wsx.Conn, es *extState, req *protocol.ExecRequestMs
 		res.Error = "command cancelled"
 	}
 	log.Debug("exec completed", logging.F("id", req.ID), logging.F("code", res.Code))
-	h.recordAudit("exec", "client", req.Command, res.Code == 0)
+	h.recordAudit("exec", es.auditActor(), req.Command, res.Code == 0)
 	_ = h.sendExt(conn, es, res)
 }
 
@@ -357,8 +375,8 @@ func (h *Host) handleRPC(conn *wsx.Conn, es *extState, msg *protocol.RPCRequestM
 	if msg.Params != "" {
 		req.Params = json.RawMessage(msg.Params)
 	}
-	resp := h.rpcReg.Dispatch(context.Background(), req)
-	h.recordAudit("rpc", "client", msg.Method, resp.OK)
+	resp := h.rpcReg.Dispatch(withRPCActor(context.Background(), es.auditActor()), req)
+	h.recordAudit("rpc", es.auditActor(), msg.Method, resp.OK)
 	out := &protocol.RPCResponseMsg{
 		Type:   "rpc_response",
 		ID:     resp.ID,
@@ -391,7 +409,7 @@ func (h *Host) handleFileRequest(conn *wsx.Conn, es *extState, req *protocol.Fil
 	if isWriteOp {
 		if err := h.rbac.Check(h.activeRole(), rbac.PermFileWrite); err != nil {
 			reply.OK, reply.Error = false, "file write denied in read-only mode"
-			h.recordAudit("file_"+req.Op, "client", req.Path, false)
+			h.recordAudit("file_"+req.Op, es.auditActor(), req.Path, false)
 			return h.sendExt(conn, es, reply)
 		}
 	} else if err := h.rbac.Check(h.activeRole(), rbac.PermFileRead); err != nil {
@@ -421,21 +439,21 @@ func (h *Host) handleFileRequest(conn *wsx.Conn, es *extState, req *protocol.Fil
 		if err := es.store.Mkdir(req.Path); err != nil {
 			reply.OK, reply.Error = false, err.Error()
 		}
-		h.recordAudit("file_mkdir", "client", req.Path, reply.OK)
+		h.recordAudit("file_mkdir", es.auditActor(), req.Path, reply.OK)
 		return h.sendExt(conn, es, reply)
 
 	case "rm":
 		if err := es.store.Remove(req.Path); err != nil {
 			reply.OK, reply.Error = false, err.Error()
 		}
-		h.recordAudit("file_rm", "client", req.Path, reply.OK)
+		h.recordAudit("file_rm", es.auditActor(), req.Path, reply.OK)
 		return h.sendExt(conn, es, reply)
 
 	case "rename":
 		if err := es.store.Rename(req.Path, req.Target); err != nil {
 			reply.OK, reply.Error = false, err.Error()
 		}
-		h.recordAudit("file_rename", "client", req.Path+"->"+req.Target, reply.OK)
+		h.recordAudit("file_rename", es.auditActor(), req.Path+"->"+req.Target, reply.OK)
 		return h.sendExt(conn, es, reply)
 
 	case "get_start":
@@ -476,12 +494,26 @@ func (h *Host) handleFileRequest(conn *wsx.Conn, es *extState, req *protocol.Fil
 			reply.OK, reply.Error = false, fileops.ErrTooLarge.Error()
 			return h.sendExt(conn, es, reply)
 		}
+		es.mu.Lock()
+		_, dup := es.uploads[req.ID]
+		es.mu.Unlock()
+		if dup {
+			reply.OK, reply.Error = false, "upload id already active"
+			return h.sendExt(conn, es, reply)
+		}
 		finalAbs, tmp, err := es.store.CreateTempForUpload(req.Path)
 		if err != nil {
 			reply.OK, reply.Error = false, err.Error()
 			return h.sendExt(conn, es, reply)
 		}
 		es.mu.Lock()
+		if _, exists := es.uploads[req.ID]; exists {
+			es.mu.Unlock()
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+			reply.OK, reply.Error = false, "upload id already active"
+			return h.sendExt(conn, es, reply)
+		}
 		es.uploads[req.ID] = &pendingUpload{
 			tmpPath:  tmp.Name(),
 			finalAbs: finalAbs,
@@ -511,7 +543,7 @@ func (h *Host) handleFileRequest(conn *wsx.Conn, es *extState, req *protocol.Fil
 			reply.SHA256 = sha
 			reply.Size = u.written
 		}
-		h.recordAudit("file_put", "client", u.finalAbs, reply.OK)
+		h.recordAudit("file_put", es.auditActor(), u.finalAbs, reply.OK)
 		return h.sendExt(conn, es, reply)
 
 	case "cancel":
@@ -568,6 +600,16 @@ func (h *Host) handleFileRequest(conn *wsx.Conn, es *extState, req *protocol.Fil
 			reply.OK, reply.Error = false, err.Error()
 			return h.sendExt(conn, es, reply)
 		}
+		planSHA := strings.TrimSpace(plan.SHA256)
+		reqSHA := strings.TrimSpace(req.SHA256)
+		if planSHA == "" {
+			reply.OK, reply.Error = false, "delta plan missing required sha256"
+			return h.sendExt(conn, es, reply)
+		}
+		if reqSHA != "" && !strings.EqualFold(planSHA, reqSHA) {
+			reply.OK, reply.Error = false, "delta plan sha256 does not match request sha256"
+			return h.sendExt(conn, es, reply)
+		}
 		abs, err := es.store.Resolve(req.Path)
 		if err != nil {
 			reply.OK, reply.Error = false, err.Error()
@@ -586,35 +628,25 @@ func (h *Host) handleFileRequest(conn *wsx.Conn, es *extState, req *protocol.Fil
 			reply.OK, reply.Error = false, fileops.ErrTooLarge.Error()
 			return h.sendExt(conn, es, reply)
 		}
-		basis, err := os.ReadFile(abs)
-		if err != nil {
-			reply.OK, reply.Error = false, err.Error()
-			return h.sendExt(conn, es, reply)
-		}
-		rebuilt, err := fileops.ApplyDeltaLimit(basis, plan, es.store.MaxFileBytes)
-		if err != nil {
-			reply.OK, reply.Error = false, err.Error()
-			return h.sendExt(conn, es, reply)
-		}
 		finalAbs, tmp, err := es.store.CreateTempForUpload(req.Path)
 		if err != nil {
 			reply.OK, reply.Error = false, err.Error()
 			return h.sendExt(conn, es, reply)
 		}
-		_, werr := tmp.Write(rebuilt)
+		written, _, derr := fileops.ApplyDeltaFile(abs, tmp, plan, es.store.MaxFileBytes)
 		_ = tmp.Close()
-		if werr != nil {
+		if derr != nil {
 			_ = os.Remove(tmp.Name())
-			reply.OK, reply.Error = false, werr.Error()
+			reply.OK, reply.Error = false, derr.Error()
 			return h.sendExt(conn, es, reply)
 		}
-		sha, err := fileops.CommitTemp(tmp.Name(), finalAbs, plan.SHA256, req.Mode)
+		sha, err := fileops.CommitTemp(tmp.Name(), finalAbs, planSHA, req.Mode)
 		if err != nil {
 			reply.OK, reply.Error = false, err.Error()
 		} else {
 			reply.SHA256 = sha
-			reply.Size = int64(len(rebuilt))
-			h.recordAudit("delta_sync", "client", req.Path, true)
+			reply.Size = written
+			h.recordAudit("delta_sync", es.auditActor(), req.Path, true)
 		}
 		return h.sendExt(conn, es, reply)
 
@@ -697,14 +729,14 @@ func (h *Host) handleFwdOpen(conn *wsx.Conn, es *extState, msg *protocol.FwdOpen
 		_ = h.sendExt(conn, es, &protocol.FwdOpenedMsg{
 			Type: "fwd_opened", StreamID: msg.StreamID, OK: false, Error: "port forwarding is disabled on this host",
 		})
-		h.recordAudit("forward", "client", msg.Address, false)
+		h.recordAudit("forward", es.auditActor(), msg.Address, false)
 		return
 	}
 	if err := h.rbac.Check(h.activeRole(), rbac.PermForward); err != nil {
 		_ = h.sendExt(conn, es, &protocol.FwdOpenedMsg{
 			Type: "fwd_opened", StreamID: msg.StreamID, OK: false, Error: "port forwarding denied in read-only mode",
 		})
-		h.recordAudit("forward", "client", msg.Address, false)
+		h.recordAudit("forward", es.auditActor(), msg.Address, false)
 		return
 	}
 	switch msg.Kind {
@@ -760,7 +792,7 @@ func (h *Host) handleFwdOpen(conn *wsx.Conn, es *extState, msg *protocol.FwdOpen
 			es.streams[sid] = nc
 			es.mu.Unlock()
 			_ = h.sendExt(conn, es, &protocol.FwdOpenMsg{
-				Type: "fwd_open", StreamID: sid, Kind: "remote-accept", Address: msg.Address,
+				Type: "fwd_open", StreamID: sid, Kind: "remote-accept", Address: ln.Addr().String(),
 			})
 			go h.pumpFwdConn(conn, es, sid, nc)
 		}

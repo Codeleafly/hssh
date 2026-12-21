@@ -81,6 +81,10 @@ type HostConfig struct {
 	DisableForward bool
 	// ReadOnly enforces RBAC RoleReadOnly across sessions, exec, fileops, forward, and kill.
 	ReadOnly bool
+	// EnableMetrics explicitly allows unauthenticated remote access to /metrics,
+	// /api/metrics, and /dashboard. When false (default), those endpoints require
+	// host auth (Bearer token / Basic password) or loopback when AuthMode is none.
+	EnableMetrics bool
 	// MaxUploadSize caps single-file transfer size in bytes (0 = default 512 MiB).
 	MaxUploadSize int64
 	// RateLimitPerMin caps per-IP connection/auth rate per minute (0 = disabled).

@@ -79,6 +79,7 @@ var hostFlags = FlagSpec{
 		"allow-unauthenticated", "allow-resume", "per-session-cwd",
 		"quiet", "no-color", "generate-token",
 		"disable-exec", "disable-fileops", "disable-forward", "readonly",
+		"enable-metrics",
 	},
 }
 
@@ -102,6 +103,17 @@ var sessionFlags = connectFlags.Merge(FlagSpec{Values: []string{"session", "cwd"
 //
 // and a value flag may be spelled -p for its short form.
 func Parse(argv []string, spec FlagSpec) (*Flags, error) {
+	return parseFlags(argv, spec, nil)
+}
+
+// ParseStopAfter behaves like Parse except that once stopWhen(f) returns true
+// after a positional argument, all remaining argv tokens are appended verbatim
+// to f.args without flag parsing.
+func ParseStopAfter(argv []string, spec FlagSpec, stopWhen func(*Flags) bool) (*Flags, error) {
+	return parseFlags(argv, spec, stopWhen)
+}
+
+func parseFlags(argv []string, spec FlagSpec, stopWhen func(*Flags) bool) (*Flags, error) {
 	known := make(map[string]bool, len(spec.Values))
 	for _, v := range spec.Values {
 		known[v] = true
@@ -178,6 +190,10 @@ func Parse(argv []string, spec FlagSpec) (*Flags, error) {
 			return f, fmt.Errorf("flag -%s needs a value", short)
 		default:
 			f.args = append(f.args, a)
+			if stopWhen != nil && stopWhen(f) {
+				f.args = append(f.args, argv[i+1:]...)
+				return f, nil
+			}
 		}
 	}
 	return f, nil

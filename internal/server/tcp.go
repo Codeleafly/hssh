@@ -137,7 +137,7 @@ func (h *Host) serveTCPConn(tc *transport.TCPConn) {
 			if m.Params != "" {
 				req.Params = json.RawMessage(m.Params)
 			}
-			resp := h.rpcReg.Dispatch(context.Background(), req)
+			resp := h.rpcReg.Dispatch(withRPCActor(context.Background(), remote), req)
 			h.recordAudit("tcp_rpc", remote, m.Method, resp.OK)
 			out := &protocol.RPCResponseMsg{
 				Type:   "rpc_response",

@@ -147,18 +147,14 @@ func EncodeControl(msg any) ([]byte, error) {
 		return nil, ErrFrameTooBig
 	}
 	out := make([]byte, 1+len(raw))
-	out[0] = byte(opForMessage(msg))
+	out[0] = byte(opForRaw(raw))
 	copy(out[1:], raw)
 	return out, nil
 }
 
-// opForMessage inspects the marshalled JSON for its declared type so the
-// opcode byte and the JSON body can never disagree.
-func opForMessage(msg any) OpCode {
-	raw, err := json.Marshal(msg)
-	if err != nil {
-		return MessageError
-	}
+// opForRaw inspects the already-marshalled JSON for its declared type so the
+// opcode byte and the JSON body can never disagree, without double-marshaling.
+func opForRaw(raw []byte) OpCode {
 	var probe struct {
 		Type string `json:"type"`
 	}
