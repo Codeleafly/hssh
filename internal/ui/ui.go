@@ -126,7 +126,7 @@ func (p *Printer) Command(name, args string) {
 
 // Section prints a labelled block header with a rule.
 func (p *Printer) Section(label string) {
-	rule := strings.Repeat("─", 46)
+	rule := strings.Repeat("-", 46)
 	if p.unicode {
 		rule = strings.Repeat("─", 46)
 	}

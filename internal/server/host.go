@@ -5,25 +5,138 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/hssh/hssh/internal/audit"
 	"github.com/hssh/hssh/internal/auth"
 	"github.com/hssh/hssh/internal/config"
+	"github.com/hssh/hssh/internal/hostkey"
 	"github.com/hssh/hssh/internal/httpapi"
 	"github.com/hssh/hssh/internal/logging"
+	"github.com/hssh/hssh/internal/protocol"
 	"github.com/hssh/hssh/internal/pty"
+	"github.com/hssh/hssh/internal/ratelimit"
+	"github.com/hssh/hssh/internal/rbac"
+	"github.com/hssh/hssh/internal/rpc"
 	"github.com/hssh/hssh/internal/sessions"
 	"github.com/hssh/hssh/internal/shell"
 	"github.com/hssh/hssh/internal/wsx"
 )
+
+func (h *Host) recordAudit(action, actor, target string, ok bool) {
+	if h.auditLog == nil {
+		return
+	}
+	_ = h.auditLog.Record(audit.Event{
+		Action: action,
+		Actor:  actor,
+		Target: target,
+		OK:     ok,
+	})
+}
+
+func (h *Host) activeRole() string {
+	if h.cfg.ReadOnly {
+		return rbac.RoleReadOnly
+	}
+	return rbac.RoleAdmin
+}
+
+func (h *Host) authorizedKeysPath() string {
+	if h.cfg.AuthorizedKeys != "" {
+		return h.cfg.AuthorizedKeys
+	}
+	return hostkey.DefaultAuthorizedKeysPath()
+}
+
+func (h *Host) newRPCRegistry() *rpc.Registry {
+	reg := rpc.NewRegistry(func(_ context.Context, method string) error {
+		role := h.activeRole()
+		switch method {
+		case "system.info", "sessions.list":
+			return h.rbac.Check(role, rbac.PermSessionsList)
+		case "sessions.kill":
+			return h.rbac.Check(role, rbac.PermSessionsKill)
+		case "audit.verify":
+			return h.rbac.Check(role, rbac.PermAdmin)
+		default:
+			return nil
+		}
+	}, 15*time.Second)
+
+	reg.Register("system.info", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return map[string]any{
+			"name":            protocol.Name,
+			"version":         protocol.VersionString,
+			"protocol":        protocol.Version,
+			"os":              runtime.GOOS,
+			"arch":            runtime.GOARCH,
+			"sessions":        h.mgr.Count(),
+			"shell":           h.shellSpec.Path,
+			"workdir":         h.workDir,
+			"readonly":        h.cfg.ReadOnly,
+			"disable_exec":    h.cfg.DisableExec,
+			"disable_fileops": h.cfg.DisableFileOps,
+			"disable_forward": h.cfg.DisableForward,
+		}, nil
+	})
+	reg.Register("sessions.list", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return h.mgr.List(), nil
+	})
+	reg.Register("sessions.kill", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		if len(raw) == 0 {
+			return nil, errors.New("sessions.kill requires {\"id\":\"...\"}")
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("sessions.kill requires a non-empty session id")
+		}
+		targetID := strings.TrimSpace(p.ID)
+		// Allow unique prefix match (like `hssh sessions` short IDs).
+		if _, ok := h.lookup(targetID); !ok {
+			var matches []string
+			for _, id := range h.liveIDs() {
+				if strings.HasPrefix(id, targetID) {
+					matches = append(matches, id)
+				}
+			}
+			if len(matches) == 1 {
+				targetID = matches[0]
+			} else if len(matches) > 1 {
+				return nil, fmt.Errorf("ambiguous session id prefix %q (%d matches)", targetID, len(matches))
+			} else {
+				return nil, sessions.ErrNotFound
+			}
+		}
+		h.closeSession(targetID, "killed via rpc")
+		h.recordAudit("sessions_kill", "client", targetID, true)
+		return map[string]any{"killed": true, "id": targetID}, nil
+	})
+	reg.Register("audit.verify", func(_ context.Context, _ json.RawMessage) (any, error) {
+		if h.auditPath == "" {
+			return map[string]any{"enabled": false}, nil
+		}
+		n, err := audit.VerifyChain(h.auditPath)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"enabled": true, "records": n, "valid": true}, nil
+	})
+	return reg
+}
 
 // Host is a running HSSH server.
 type Host struct {
@@ -33,6 +146,13 @@ type Host struct {
 	mgr      *sessions.Manager
 	http     *httpapi.Server
 	limits   wsx.Limits
+	hostKey   *hostkey.KeyPair
+	auditLog  *audit.Logger
+	auditPath string
+	rbac      *rbac.Policy
+	limiter   *ratelimit.Limiter
+	rpcReg    *rpc.Registry
+	tcpLn     net.Listener
 
 	shellSpec shell.Spec
 	workDir   string
@@ -103,17 +223,52 @@ func New(o Options) (*Host, error) {
 	if o.Config.MaxFrameSize >= 1024 {
 		limits.MaxFrameBytes = int64(o.Config.MaxFrameSize)
 	}
+	hostKeyPath := o.Config.HostKeyFile
+	if hostKeyPath == "" {
+		hostKeyPath = hostkey.DefaultHostKeyPath()
+	}
+	hk, hkErr := hostkey.LoadOrCreate(hostKeyPath, "hssh-host")
+	if hkErr != nil {
+		log.Warn("host key load/create failed; using ephemeral key",
+			logging.F("path", hostKeyPath),
+			logging.F("reason", hkErr.Error()))
+		hk, _ = hostkey.Generate("hssh-host-ephemeral")
+	}
+
+	var al *audit.Logger
+	auditPath := o.Config.AuditLog
+	if auditPath == "" {
+		auditPath = filepath.Join(config.HSSHDir(), "audit.jsonl")
+	}
+	if auditPath != "" {
+		l, lerr := audit.Open(auditPath)
+		if lerr != nil {
+			log.Warn("audit log unavailable",
+				logging.F("path", auditPath),
+				logging.F("reason", lerr.Error()))
+			auditPath = ""
+		} else {
+			al = l
+		}
+	}
+
 	h := &Host{
 		cfg:       o.Config,
 		log:       log,
 		verifier:  verifier,
 		mgr:       sessions.NewManager(o.Config.MaxSessions, o.Config.IdleTimeout),
 		limits:    limits,
+		hostKey:   hk,
+		auditLog:  al,
+		auditPath: auditPath,
+		rbac:      rbac.DefaultPolicy(),
+		limiter:   ratelimit.New(ratelimit.Config{RatePerMinute: o.Config.RateLimitPerMin}),
 		shellSpec: spec,
 		workDir:   workDir,
 		live:      make(map[string]*liveSession),
 		stopped:   make(chan struct{}),
 	}
+	h.rpcReg = h.newRPCRegistry()
 
 	// The session manager's close hook is the single place that guarantees a
 	// PTY is released when a session is removed for any reason.
@@ -165,6 +320,14 @@ func (h *Host) Sessions() *sessions.Manager { return h.mgr }
 // WorkDir is the default working directory new sessions start in.
 func (h *Host) WorkDir() string { return h.workDir }
 
+// TCPAddr returns the bound native TCP listener address, if enabled.
+func (h *Host) TCPAddr() string {
+	if h.tcpLn == nil {
+		return ""
+	}
+	return h.tcpLn.Addr().String()
+}
+
 // BindHost is the address the host was configured to listen on.
 func (h *Host) BindHost() string { return h.cfg.Host }
 
@@ -179,6 +342,12 @@ func (h *Host) Start() (string, error) {
 			h.log.Error("http server stopped", logging.F("reason", err.Error()))
 		}
 	}()
+	if _, err := h.startTCPListener(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = h.http.Shutdown(ctx)
+		return "", err
+	}
 	h.startBackgroundWatchers()
 	return addr.String(), nil
 }
@@ -234,6 +403,9 @@ func (h *Host) Shutdown(ctx context.Context) error {
 	h.stopOnce.Do(func() {
 		h.closing.Store(true)
 		close(h.stopped)
+		if h.tcpLn != nil {
+			_ = h.tcpLn.Close()
+		}
 		err = h.http.Shutdown(ctx)
 
 		ids := h.liveIDs()
@@ -307,25 +479,38 @@ func (h *Host) upgrade(w http.ResponseWriter, r *http.Request) (*wsx.Conn, error
 		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 		return nil, errors.New("server is shutting down")
 	}
+	if h.limiter.Enabled() && !h.limiter.Allow(remoteAddr(r)) {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "too many connection attempts", http.StatusTooManyRequests)
+		h.recordAudit("ratelimit", remoteAddr(r), "upgrade", false)
+		return nil, errors.New("rate limit exceeded")
+	}
 	if h.cfg.MaxSessions > 0 && h.mgr.Count() >= h.cfg.MaxSessions {
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "session limit reached", http.StatusServiceUnavailable)
 		return nil, sessions.ErrFull
 	}
 
+	// Reject clients that do not negotiate HSSH's subprotocol before hijacking
+	// the HTTP response so a plain WebSocket client gets a clean HTTP 400.
+	hasSubproto := false
+	for _, v := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.TrimSpace(part) == wsx.ProtocolSubprotocol {
+				hasSubproto = true
+				break
+			}
+		}
+	}
+	if !hasSubproto {
+		http.Error(w, "unsupported websocket subprotocol", http.StatusBadRequest)
+		return nil, errors.New("unsupported websocket subprotocol")
+	}
+
 	up := wsx.Upgrader(h.limits, h.originCheck)
 	ws, err := up.Upgrade(w, r, nil)
 	if err != nil {
-		// gorilla already wrote the HTTP error response.
 		return nil, err
-	}
-	// Gorilla only offers the subprotocol; it still completes the upgrade
-	// when the client offers nothing. Reject that: a plain WebSocket client
-	// must not be able to attach to a terminal socket.
-	if ws.Subprotocol() != wsx.ProtocolSubprotocol {
-		http.Error(w, "unsupported websocket subprotocol", http.StatusBadRequest)
-		_ = ws.Close()
-		return nil, errors.New("unsupported websocket subprotocol")
 	}
 	return wsx.NewConn(ws, h.limits), nil
 }

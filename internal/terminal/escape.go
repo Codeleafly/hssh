@@ -205,3 +205,89 @@ func (p *EscapeParser) matchAt(b []byte, _ []byte) (complete bool, n int) {
 	}
 	return false, bestPartial
 }
+
+// EscapeAction identifies an OpenSSH-style tilde escape action.
+type EscapeAction int
+
+const (
+	EscapeNone EscapeAction = iota
+	EscapeDisconnect
+	EscapeHelp
+	EscapeSuspend
+	EscapeListForwards
+)
+
+// EscapeHelpText is printed locally when the user enters "~?" at line start.
+const EscapeHelpText = "\r\nSupported escape sequences:\r\n" +
+	"  ~.   - terminate connection\r\n" +
+	"  ~^Z  - suspend client info\r\n" +
+	"  ~#   - list forwarded connections\r\n" +
+	"  ~?   - this message\r\n" +
+	"  ~~   - send the escape character by typing it twice\r\n"
+
+// FilterEvent scans raw input for OpenSSH line-start tilde escapes (~., ~?,
+// ~^Z, ~#, ~~) as well as configured disconnect keys, while preserving bytes
+// to forward.
+func (p *EscapeParser) FilterEvent(data []byte) (forward []byte, action EscapeAction) {
+	if p == nil || len(data) == 0 {
+		return data, EscapeNone
+	}
+	// First check standard disconnect sequences.
+	// Handle extended tilde escapes only when at line start with "~<x>".
+	buf := make([]byte, 0, len(p.carry)+len(data))
+	buf = append(buf, p.carry...)
+	buf = append(buf, data...)
+	p.carry = p.carry[:0]
+
+	out := make([]byte, 0, len(buf))
+	i := 0
+	for i < len(buf) {
+		if p.lineStart() && buf[i] == '~' {
+			if i+1 >= len(buf) {
+				p.carry = append(p.carry, '~')
+				break
+			}
+			switch buf[i+1] {
+			case '.':
+				return out, EscapeDisconnect
+			case '?':
+				i += 2
+				return append(out, buf[i:]...), EscapeHelp
+			case 0x1a: // Ctrl+Z
+				i += 2
+				return append(out, buf[i:]...), EscapeSuspend
+			case '#':
+				i += 2
+				return append(out, buf[i:]...), EscapeListForwards
+			case '~':
+				out = append(out, '~')
+				p.col++
+				i += 2
+				continue
+			}
+		}
+		matched, consumed := p.matchAt(buf[i:], out)
+		switch {
+		case matched:
+			return out, EscapeDisconnect
+		case consumed > 0:
+			p.carry = append(p.carry, buf[i:i+consumed]...)
+			i += consumed
+		default:
+			b := buf[i]
+			out = append(out, b)
+			switch {
+			case b == '\n' || b == '\r':
+				p.col = 0
+			case b == 0x7f || b == 0x08:
+				if p.col > 0 {
+					p.col--
+				}
+			default:
+				p.col++
+			}
+			i++
+		}
+	}
+	return out, EscapeNone
+}

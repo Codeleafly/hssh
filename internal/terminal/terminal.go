@@ -1,7 +1,8 @@
-// Package terminal wraps local terminal control: raw mode, window size, and
-// restoring the original state. Restoration is the important part — a client
-// that leaves the user's shell in raw mode is a broken client, so every exit
-// path goes through Restore, including panics and signals.
+// Package terminal wraps local terminal control: raw mode, window size,
+// password reading, and restoring the original state using only the Go
+// standard library. Restoration is the important part — a client that leaves
+// the user's shell in raw mode is a broken client, so every exit path goes
+// through Restore, including panics and signals.
 package terminal
 
 import (
@@ -10,8 +11,6 @@ import (
 	"io"
 	"os"
 	"sync"
-
-	"golang.org/x/term"
 )
 
 // ErrNotATerminal is returned when the given file has no terminal attached.
@@ -26,7 +25,7 @@ type Size struct {
 // State holds the original terminal attributes so they can be put back
 // verbatim.
 type State struct {
-	termios *term.State
+	saved *platformState
 
 	mu     sync.Mutex
 	f      *os.File
@@ -40,32 +39,41 @@ var (
 )
 
 // IsTerminal reports whether f is a terminal.
-func IsTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+func IsTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	return isTerminalFD(int(f.Fd()))
+}
+
+// IsTerminalFD reports whether fd is a terminal.
+func IsTerminalFD(fd int) bool { return isTerminalFD(fd) }
 
 // SizeOf returns the current window size of f.
 func SizeOf(f *os.File) (Size, error) {
-	w, h, err := term.GetSize(int(f.Fd()))
+	if f == nil {
+		return Size{}, ErrNotATerminal
+	}
+	w, h, err := getSizeFD(int(f.Fd()))
 	if err != nil {
 		return Size{}, err
 	}
 	return Size{Cols: w, Rows: h}, nil
 }
 
+// ReadPassword reads a line of input from fd with terminal echo disabled.
+func ReadPassword(fd int) ([]byte, error) { return readPasswordFD(fd) }
+
 // MakeRaw puts f into raw mode and returns a State that restores it.
-//
-// Raw mode is what an SSH client does: no line buffering, no canonical echo,
-// no signal generation from the keyboard (so Ctrl+C travels to the remote shell
-// as byte 0x03 instead of killing the local client), and every key press is
-// delivered immediately.
 func MakeRaw(f *os.File) (*State, error) {
-	if !term.IsTerminal(int(f.Fd())) {
+	if f == nil || !isTerminalFD(int(f.Fd())) {
 		return nil, ErrNotATerminal
 	}
-	old, err := term.MakeRaw(int(f.Fd()))
+	old, err := makeRawFD(int(f.Fd()))
 	if err != nil {
 		return nil, fmt.Errorf("terminal: raw mode: %w", err)
 	}
-	return &State{termios: old, f: f, active: true}, nil
+	return &State{saved: old, f: f, active: true}, nil
 }
 
 // Restore puts the terminal back exactly as it was. It is idempotent.
@@ -75,10 +83,10 @@ func (s *State) Restore() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.active || s.termios == nil {
+	if !s.active || s.saved == nil {
 		return nil
 	}
-	err := term.Restore(int(s.f.Fd()), s.termios)
+	err := restoreFD(int(s.f.Fd()), s.saved)
 	s.active = false
 	if err != nil {
 		return fmt.Errorf("terminal: restore: %w", err)

@@ -21,13 +21,18 @@ import (
 //	hssh connect --url http://server:8080
 type Flags struct {
 	values map[string]string
+	multi  map[string][]string
 	bools  map[string]bool
 	args   []string
 }
 
 // NewFlags builds an empty flag set.
 func NewFlags() *Flags {
-	return &Flags{values: map[string]string{}, bools: map[string]bool{}}
+	return &Flags{
+		values: map[string]string{},
+		multi:  map[string][]string{},
+		bools:  map[string]bool{},
+	}
 }
 
 // ErrHelp is returned when --help or -h is present.
@@ -67,9 +72,14 @@ var hostFlags = FlagSpec{
 		"host", "port", "shell", "workdir", "password", "token",
 		"tls-cert", "tls-key", "max-sessions", "idle-timeout",
 		"session-timeout", "heartbeat", "output-buffer", "log-level",
-		"public", "tunnel", "tunnel-token", "public-token",
+		"public", "tunnel", "tunnel-token", "public-token", "tcp-addr",
+		"authorized-keys", "host-key", "audit-log", "max-upload-size", "rate-limit",
 	},
-	Bools: []string{"allow-unauthenticated", "allow-resume", "per-session-cwd", "quiet", "no-color", "generate-token"},
+	Bools: []string{
+		"allow-unauthenticated", "allow-resume", "per-session-cwd",
+		"quiet", "no-color", "generate-token",
+		"disable-exec", "disable-fileops", "disable-forward", "readonly",
+	},
 }
 
 // connectFlags is the set `hssh connect` and `hssh sessions` accept.
@@ -77,8 +87,9 @@ var connectFlags = FlagSpec{
 	Values: []string{
 		"url", "server", "password", "token", "ca", "disconnect-key",
 		"timeout", "log-level", "term",
+		"identity", "strict-host-key", "record",
 	},
-	Bools: []string{"insecure", "quiet", "no-color", "no-status"},
+	Bools: []string{"insecure", "quiet", "no-color", "no-status", "auto-reconnect"},
 }
 
 // sessionFlags adds the reattach flag and the working-directory request.
@@ -143,6 +154,7 @@ func Parse(argv []string, spec FlagSpec) (*Flags, error) {
 				return f, fmt.Errorf("flag --%s needs a value", name)
 			}
 			f.values[name] = value
+			f.multi[name] = append(f.multi[name], value)
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			// Short forms.
 			short := a[1:]
@@ -160,6 +172,7 @@ func Parse(argv []string, spec FlagSpec) (*Flags, error) {
 			if i+1 < len(argv) {
 				i++
 				f.values[name] = argv[i]
+				f.multi[name] = append(f.multi[name], argv[i])
 				continue
 			}
 			return f, fmt.Errorf("flag -%s needs a value", short)
@@ -182,6 +195,11 @@ var shortNames = map[string]string{
 	"c": "ca",
 	"n": "insecure",
 	"w": "workdir",
+	"i": "identity",
+	"r": "recursive",
+	"L": "local",
+	"R": "remote",
+	"D": "dynamic",
 }
 
 // String returns a flag value, or def when absent.
@@ -190,6 +208,11 @@ func (f *Flags) String(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// Strings returns all values passed for a repeatable flag, in order.
+func (f *Flags) Strings(name string) []string {
+	return append([]string(nil), f.multi[name]...)
 }
 
 // Int returns an integer flag.

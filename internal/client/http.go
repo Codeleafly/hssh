@@ -186,6 +186,6 @@ func (c *Client) colorScheme() string {
 	}
 }
 
-var versionString = "1.0.0"
+var versionString = "1.0.1"
 
 func nowMillis() int64 { return time.Now().UnixMilli() }

@@ -9,30 +9,57 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 const supported = true
 
-// windowsPTY drives a Windows ConPTY (pseudo console). ConPTY is a real
-// console host: conhost.exe renders the screen and the child process sees a
-// genuine console, so PowerShell, cmd.exe, python, vim and friends behave
-// interactively.
-type windowsPTY struct {
-	proc    *os.Process
-	pid     int
-	hPC     windows.Handle
-	inW     *os.File
-	outR    *os.File
-	mu      sync.Mutex
-	closed  bool
-	pcClose bool
+var (
+	kernel32                              = syscall.NewLazyDLL("kernel32.dll")
+	procCreatePseudoConsole               = kernel32.NewProc("CreatePseudoConsole")
+	procResizePseudoConsole               = kernel32.NewProc("ResizePseudoConsole")
+	procClosePseudoConsole                = kernel32.NewProc("ClosePseudoConsole")
+	procInitializeProcThreadAttributeList = kernel32.NewProc("InitializeProcThreadAttributeList")
+	procUpdateProcThreadAttribute         = kernel32.NewProc("UpdateProcThreadAttribute")
+	procDeleteProcThreadAttributeList     = kernel32.NewProc("DeleteProcThreadAttributeList")
+	procCreateProcessW                    = kernel32.NewProc("CreateProcessW")
+	procTerminateProcess                  = kernel32.NewProc("TerminateProcess")
+	procGetExitCodeProcess                = kernel32.NewProc("GetExitCodeProcess")
+)
 
-	// handle for the process object, so we can query the exit code after the
-	// process handle is released.
-	hProcess windows.Handle
+const (
+	winProcThreadAttributePseudoConsole = 0x00020016
+	winCreateUnicodeEnvironment         = 0x00000400
+	winExtendedStartupInfoPresent       = 0x00080000
+	winInfinite                         = 0xFFFFFFFF
+)
+
+type winCoord struct {
+	X int16
+	Y int16
+}
+
+func (c winCoord) pack() uintptr {
+	return uintptr(uint32(uint16(c.X)) | (uint32(uint16(c.Y)) << 16))
+}
+
+type winStartupInfoEx struct {
+	StartupInfo   syscall.StartupInfo
+	AttributeList unsafe.Pointer
+}
+
+// windowsPTY drives a Windows ConPTY (pseudo console) using only the Go
+// standard library syscall package (zero external dependencies).
+type windowsPTY struct {
+	pid      int
+	hPC      syscall.Handle
+	inW      *os.File
+	outR     *os.File
+	mu       sync.Mutex
+	closed   bool
+	pcClose  bool
+	hProcess syscall.Handle
 }
 
 func fileExists(path string) bool {
@@ -47,6 +74,10 @@ func fileExists(path string) bool {
 }
 
 func openPlatform(opts OpenOptions) (PTY, error) {
+	if err := procCreatePseudoConsole.Find(); err != nil {
+		return nil, fmt.Errorf("pty: ConPTY requires Windows 10 1809+: %w", err)
+	}
+
 	bin := opts.Command
 	if bin == "" {
 		bin, _ = lookup(opts.OnWindows)
@@ -55,79 +86,90 @@ func openPlatform(opts OpenOptions) (PTY, error) {
 		return nil, errors.New("pty: no shell executable found (tried COMSPEC, powershell.exe, pwsh.exe)")
 	}
 
-	// Pipe A: client -> console input.  ConPTY reads A.r, we write A.w.
-	// Pipe B: console output -> client. ConPTY writes B.w, we read B.r.
 	inR, inW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
-		inR.Close()
-		inW.Close()
+		_ = inR.Close()
+		_ = inW.Close()
 		return nil, err
 	}
 
-	size := windows.Coord{X: int16(opts.Winsize.Cols), Y: int16(opts.Winsize.Rows)}
-	var hPC windows.Handle
-	if err := windows.CreatePseudoConsole(size, windows.Handle(inR.Fd()), windows.Handle(outW.Fd()), 0, &hPC); err != nil {
-		inR.Close()
-		inW.Close()
-		outR.Close()
-		outW.Close()
-		return nil, fmt.Errorf("pty: CreatePseudoConsole: %w", err)
+	size := winCoord{X: int16(opts.Winsize.Cols), Y: int16(opts.Winsize.Rows)}
+	var hPC syscall.Handle
+	hr, _, _ := procCreatePseudoConsole.Call(
+		size.pack(),
+		inR.Fd(),
+		outW.Fd(),
+		0,
+		uintptr(unsafe.Pointer(&hPC)),
+	)
+	if hr != 0 {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, fmt.Errorf("pty: CreatePseudoConsole HRESULT %#x", hr)
 	}
 
-	// The parent must drop the ConPTY-side ends, otherwise the pipes never
-	// report EOF.
-	inR.Close()
-	outW.Close()
+	_ = inR.Close()
+	_ = outW.Close()
 
 	p := &windowsPTY{
-		hPC:      hPC,
-		inW:      inW,
-		outR:     outR,
-		hProcess: 0,
+		hPC:  hPC,
+		inW:  inW,
+		outR: outR,
 	}
 
 	if err := p.spawn(bin, opts); err != nil {
-		windows.ClosePseudoConsole(hPC)
-		inW.Close()
-		outR.Close()
+		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
+		_ = inW.Close()
+		_ = outR.Close()
 		return nil, err
 	}
 	return p, nil
 }
 
-// spawn creates the child process attached to hPC via
-// PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
 func (p *windowsPTY) spawn(bin string, opts OpenOptions) error {
-	attrList, err := windows.NewProcThreadAttributeList(1)
-	if err != nil {
-		return fmt.Errorf("pty: NewProcThreadAttributeList: %w", err)
+	var attrSize uintptr
+	_, _, _ = procInitializeProcThreadAttributeList.Call(0, 1, 0, uintptr(unsafe.Pointer(&attrSize)))
+	if attrSize == 0 {
+		return errors.New("pty: InitializeProcThreadAttributeList returned size 0")
 	}
-	defer attrList.Delete()
 
-	if err := attrList.Update(
-		windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-		unsafe.Pointer(p.hPC),
+	attrBuf := make([]byte, attrSize)
+	attrList := unsafe.Pointer(&attrBuf[0])
+	ok, _, err := procInitializeProcThreadAttributeList.Call(uintptr(attrList), 1, 0, uintptr(unsafe.Pointer(&attrSize)))
+	if ok == 0 {
+		return fmt.Errorf("pty: InitializeProcThreadAttributeList: %w", err)
+	}
+	defer procDeleteProcThreadAttributeList.Call(uintptr(attrList))
+
+	ok, _, err = procUpdateProcThreadAttribute.Call(
+		uintptr(attrList),
+		0,
+		winProcThreadAttributePseudoConsole,
+		uintptr(p.hPC),
 		unsafe.Sizeof(p.hPC),
-	); err != nil {
+		0,
+		0,
+	)
+	if ok == 0 {
 		return fmt.Errorf("pty: UpdateProcThreadAttribute(pseudoconsole): %w", err)
 	}
 
-	si := &windows.StartupInfoEx{}
+	si := &winStartupInfoEx{}
 	si.StartupInfo.Cb = uint32(unsafe.Sizeof(*si))
-	si.ProcThreadAttributeList = attrList.List()
+	si.AttributeList = attrList
 
-	argv := append([]string{bin}, opts.Args...)
-	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(argv))
+	cmdLineStr := composeCommandLine(append([]string{bin}, opts.Args...))
+	cmdLine, err := syscall.UTF16PtrFromString(cmdLineStr)
 	if err != nil {
 		return err
 	}
 
-	// The child inherits the environment we hand it; a nil env means "inherit
-	// ours", which would break session isolation, so always pass an explicit one.
 	envPtr, err := envBlockPtr(opts.mergeEnv())
 	if err != nil {
 		return err
@@ -135,7 +177,7 @@ func (p *windowsPTY) spawn(bin string, opts OpenOptions) error {
 
 	var dirPtr *uint16
 	if opts.Dir != "" {
-		dirPtr, err = windows.UTF16PtrFromString(opts.Dir)
+		dirPtr, err = syscall.UTF16PtrFromString(opts.Dir)
 		if err != nil {
 			return err
 		}
@@ -143,30 +185,47 @@ func (p *windowsPTY) spawn(bin string, opts OpenOptions) error {
 
 	var appNamePtr *uint16
 	if strings.ContainsAny(bin, `/\:`) {
-		appNamePtr, err = windows.UTF16PtrFromString(bin)
+		appNamePtr, err = syscall.UTF16PtrFromString(bin)
 		if err != nil {
 			return err
 		}
 	}
 
-	var pi windows.ProcessInformation
-	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)
-	if err := windows.CreateProcess(
-		appNamePtr, cmdLine, nil, nil, false, flags,
-		envPtr, dirPtr, &si.StartupInfo, &pi,
-	); err != nil {
-		return fmt.Errorf("pty: CreateProcess: %w", err)
+	var pi syscall.ProcessInformation
+	flags := uint32(winCreateUnicodeEnvironment | winExtendedStartupInfoPresent)
+	ok, _, err = procCreateProcessW.Call(
+		uintptr(unsafe.Pointer(appNamePtr)),
+		uintptr(unsafe.Pointer(cmdLine)),
+		0,
+		0,
+		0,
+		uintptr(flags),
+		uintptr(unsafe.Pointer(envPtr)),
+		uintptr(unsafe.Pointer(dirPtr)),
+		uintptr(unsafe.Pointer(&si.StartupInfo)),
+		uintptr(unsafe.Pointer(&pi)),
+	)
+	if ok == 0 {
+		return fmt.Errorf("pty: CreateProcessW: %w", err)
 	}
 
-	windows.CloseHandle(pi.Thread)
+	_ = syscall.CloseHandle(pi.Thread)
 	p.hProcess = pi.Process
 	p.pid = int(pi.ProcessId)
 	return nil
 }
 
-// envBlockPtr builds a NUL-separated, double-NUL-terminated UTF-16 environment
-// block as required by CreateProcess. Windows requires the block to be sorted
-// case-insensitively for some APIs; sorting keeps behaviour predictable.
+func composeCommandLine(args []string) string {
+	var b strings.Builder
+	for i, arg := range args {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(syscall.EscapeArg(arg))
+	}
+	return b.String()
+}
+
 func envBlockPtr(env []string) (*uint16, error) {
 	keys := make(map[string]string, len(env))
 	for _, kv := range env {
@@ -187,35 +246,50 @@ func envBlockPtr(env []string) (*uint16, error) {
 		b.WriteString(kv)
 		b.WriteByte(0)
 	}
-	b.WriteByte(0) // block terminator
-	return windows.UTF16PtrFromString(b.String())
+	b.WriteByte(0)
+	return syscall.UTF16PtrFromString(b.String())
 }
 
-func (p *windowsPTY) Read(b []byte) (int, error)  { return p.outR.Read(b) }
-func (p *windowsPTY) Write(b []byte) (int, error) { return p.inW.Write(b) }
+func (p *windowsPTY) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	f := p.outR
+	p.mu.Unlock()
+	if f == nil {
+		return 0, ErrClosed
+	}
+	return f.Read(b)
+}
 
-// Resize calls ResizePseudoConsole, which makes conhost reflow its buffer and
-// notify attached clients of a new window size.
+func (p *windowsPTY) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	f := p.inW
+	p.mu.Unlock()
+	if f == nil {
+		return 0, ErrClosed
+	}
+	return f.Write(b)
+}
+
 func (p *windowsPTY) Resize(ws Winsize) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed || p.pcClose {
 		return ErrClosed
 	}
-	return windows.ResizePseudoConsole(p.hPC, windows.Coord{
-		X: int16(ws.Cols),
-		Y: int16(ws.Rows),
-	})
+	hr, _, _ := procResizePseudoConsole.Call(
+		uintptr(p.hPC),
+		winCoord{X: int16(ws.Cols), Y: int16(ws.Rows)}.pack(),
+	)
+	if hr != 0 {
+		return fmt.Errorf("pty: ResizePseudoConsole HRESULT %#x", hr)
+	}
+	return nil
 }
 
-func (p *windowsPTY) Pid() int { return p.pid }
-
-func (p *windowsPTY) Name() string { return fmt.Sprintf("ConPTY:%d", p.pid) }
-
+func (p *windowsPTY) Pid() int        { return p.pid }
+func (p *windowsPTY) Name() string    { return fmt.Sprintf("ConPTY:%d", p.pid) }
 func (p *windowsPTY) IsWindows() bool { return true }
 
-// Close tears the console down. Closing the ConPTY sends the equivalent of a
-// console close event to the attached client processes.
 func (p *windowsPTY) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -225,16 +299,20 @@ func (p *windowsPTY) Close() error {
 	p.closed = true
 	if !p.pcClose {
 		p.pcClose = true
-		windows.ClosePseudoConsole(p.hPC)
+		_, _, _ = procClosePseudoConsole.Call(uintptr(p.hPC))
 	}
+	inW, outR := p.inW, p.outR
+	p.inW, p.outR = nil, nil
 	p.mu.Unlock()
+	if inW != nil {
+		_ = inW.Close()
+	}
+	if outR != nil {
+		_ = outR.Close()
+	}
 	return nil
 }
 
-// Terminate has no POSIX signal semantics on Windows; every interactive
-// control character is delivered as an input byte instead (ConPTY translates
-// Ctrl+C into a console control event for the attached client). A non-zero
-// signal therefore maps to TerminateProcess.
 func (p *windowsPTY) Terminate(sig int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -244,20 +322,24 @@ func (p *windowsPTY) Terminate(sig int) error {
 	if sig == 0 {
 		return nil
 	}
-	return windows.TerminateProcess(p.hProcess, uint32(sig))
+	ok, _, err := procTerminateProcess.Call(uintptr(p.hProcess), uintptr(uint32(sig)))
+	if ok == 0 {
+		return err
+	}
+	return nil
 }
 
-// ExitCode blocks until the child exits and returns its exit code. It is used
-// by the session to report terminal_exit to the client.
 func (p *windowsPTY) ExitCode() int {
 	p.mu.Lock()
 	h := p.hProcess
+	p.hProcess = 0
 	p.mu.Unlock()
 	if h == 0 {
 		return -1
 	}
-	_, _ = windows.WaitForSingleObject(h, windows.INFINITE)
+	_, _ = syscall.WaitForSingleObject(h, winInfinite)
 	var code uint32
-	_ = windows.GetExitCodeProcess(h, &code)
+	_, _, _ = procGetExitCodeProcess.Call(uintptr(h), uintptr(unsafe.Pointer(&code)))
+	_ = syscall.CloseHandle(h)
 	return int(code)
 }

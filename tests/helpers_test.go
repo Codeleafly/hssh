@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/creack/pty"
+	"github.com/hssh/hssh/internal/pty"
 )
 
 // startClientFor launches `hssh connect <target>` in a PTY without a host, for
@@ -16,20 +16,22 @@ func startClientFor(t *testing.T, target string, extra ...string) *terminalClien
 	t.Helper()
 	bin := binaryPath(t)
 	args := append([]string{"connect", target}, extra...)
-	cmd := exec.Command(bin, args...)
-	cmd.Env = append(os.Environ(), "HSSH_ASCII=1", "NO_COLOR=1", "TERM=xterm-256color")
-
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 100, Rows: 30})
+	handle, err := pty.Open(pty.OpenOptions{
+		Command: bin,
+		Args:    args,
+		Env:     append(os.Environ(), "HSSH_ASCII=1", "NO_COLOR=1", "TERM=xterm-256color"),
+		Winsize: pty.Winsize{Cols: 100, Rows: 30},
+	})
 	if err != nil {
 		t.Fatalf("start client: %v", err)
 	}
-	c := &terminalClient{t: t, ptmx: ptmx, cmd: cmd, done: make(chan struct{})}
+	c := &terminalClient{t: t, handle: handle, done: make(chan struct{})}
 	t.Cleanup(c.close)
 	go func() {
 		defer close(c.done)
 		buf := make([]byte, 4096)
 		for {
-			n, err := ptmx.Read(buf)
+			n, err := handle.Read(buf)
 			if n > 0 {
 				c.mu.Lock()
 				c.seen.Write(buf[:n])
@@ -54,12 +56,9 @@ func hostHasCommand(t *testing.T, name string) bool {
 // skipOnUnsupportedPTY skips a test where the platform has no PTY.
 func skipOnUnsupportedPTY(t *testing.T) bool {
 	t.Helper()
-	f, sfd, err := pty.Open()
-	if err != nil {
-		t.Skipf("no pty support here: %v", err)
+	if !pty.Supported() {
+		t.Skip("no pty support on this platform")
 	}
-	_ = f.Close()
-	_ = sfd.Close()
 	return false
 }
 

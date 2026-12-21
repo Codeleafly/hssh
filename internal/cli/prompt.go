@@ -7,9 +7,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/hssh/hssh/internal/terminal"
 	"github.com/hssh/hssh/internal/ui"
-
-	"golang.org/x/term"
 )
 
 // Confirm asks a yes/no question on the terminal.
@@ -21,7 +20,7 @@ func Confirm(p *ui.Printer, question string, def bool) (bool, error) {
 	if err != nil {
 		// No controlling terminal (CI, service, container): fall back to
 		// stdin, and if that is not a terminal either, refuse to guess.
-		if !term.IsTerminal(int(os.Stdin.Fd())) {
+		if !terminal.IsTerminal(os.Stdin) {
 			return false, fmt.Errorf("%s (no terminal available to ask; pass the flag instead)", question)
 		}
 		return confirmOn(p, os.Stdin, os.Stdout, question, def)
@@ -61,11 +60,11 @@ func confirmOn(p *ui.Printer, in io.Reader, out io.Writer, question string, def 
 func PromptSecret(p *ui.Printer, label string) (string, error) {
 	fmt.Fprintf(os.Stderr, "  %s %s ", p.Yellow("?"), label)
 	fd := int(os.Stdin.Fd())
-	if !term.IsTerminal(fd) {
+	if !terminal.IsTerminalFD(fd) {
 		fmt.Fprintln(os.Stderr)
 		return "", fmt.Errorf("cannot read %s without a terminal; use the flag or an environment variable", label)
 	}
-	b, err := term.ReadPassword(fd)
+	b, err := terminal.ReadPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return "", err

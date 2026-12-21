@@ -17,8 +17,8 @@ import (
 //   - WriteOutput enqueues and returns. A full queue means the client is
 //     genuinely behind; the reader goroutine blocks on the channel send, which
 //     back-pressures into the PTY (and from there into the shell).
-//   - A single writer goroutine owns the socket, satisfying gorilla's
-//     one-writer rule and removing any chance of interleaved frames.
+//   - A single writer goroutine owns the socket, serializing outbound frames
+//     and removing any chance of interleaved writes.
 type wsSink struct {
 	conn *wsx.Conn
 

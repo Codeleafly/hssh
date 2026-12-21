@@ -33,7 +33,7 @@ const VersionNumber = 1
 // Name and VersionString identify this implementation to the peer.
 const (
 	Name          = "hssh"
-	VersionString = "1.0.0"
+	VersionString = "1.0.1"
 )
 
 // OpCode is the first byte of every HSSH frame.

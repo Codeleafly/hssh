@@ -178,7 +178,7 @@ func (c *rawClient) read() protocol.Frame {
 // handshakeCwd is handshake with an explicit working-directory request.
 func (c *rawClient) handshakeCwd(cols, rows int, cwd string) {
 	c.t.Helper()
-	c.sendText(&protocol.HelloMsg{Type: "hello", Protocol: protocol.Version, Client: "test", Version: "1.0.0"})
+	c.sendText(&protocol.HelloMsg{Type: "hello", Protocol: protocol.Version, Client: "test", Version: "1.0.1"})
 	// The host states its challenge before the credential.
 	ch := c.read()
 	if ch.Op != protocol.MessageAuthResult {
@@ -197,7 +197,7 @@ func (c *rawClient) handshakeCwd(cols, rows int, cwd string) {
 // handshake performs hello + auth + terminal_start.
 func (c *rawClient) handshake(cols, rows int) {
 	c.t.Helper()
-	c.sendText(&protocol.HelloMsg{Type: "hello", Protocol: protocol.Version, Client: "test", Version: "1.0.0"})
+	c.sendText(&protocol.HelloMsg{Type: "hello", Protocol: protocol.Version, Client: "test", Version: "1.0.1"})
 	// The host states its challenge before the credential.
 	ch := c.read()
 	if ch.Op != protocol.MessageAuthResult {
@@ -683,7 +683,7 @@ func TestTerminalIsReleasedOnDisconnect(t *testing.T) {
 	c.conn.Close()
 
 	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && th.host.Sessions().Count() > 0 {
+	for time.Now().Before(deadline) && (th.host.Sessions().Count() > 0 || !strings.Contains(th.log(), "pty closed")) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if n := th.host.Sessions().Count(); n != 0 {

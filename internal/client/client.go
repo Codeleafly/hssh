@@ -9,6 +9,7 @@
 package client
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,8 +26,10 @@ import (
 
 	"github.com/hssh/hssh/internal/auth"
 	"github.com/hssh/hssh/internal/config"
+	"github.com/hssh/hssh/internal/hostkey"
 	"github.com/hssh/hssh/internal/logging"
 	"github.com/hssh/hssh/internal/protocol"
+	"github.com/hssh/hssh/internal/recording"
 	"github.com/hssh/hssh/internal/terminal"
 	"github.com/hssh/hssh/internal/wsx"
 )
@@ -87,6 +91,14 @@ type Client struct {
 
 	// Detected holds info about the host from GET /health.
 	Detected *HostInfo
+	// HostFingerprint holds the server's advertised Ed25519 host key fingerprint.
+	HostFingerprint string
+	// AuthMethod records the authentication method actually used (e.g. pubkey, password, token, none).
+	AuthMethod string
+
+	onListForwards func() string
+	onSuspend      func()
+	recorder       *recording.Recorder
 }
 
 // HostInfo is the discovery document from GET /health.
@@ -110,12 +122,31 @@ type Options struct {
 	In  *os.File
 	// Prompt receives the connection banner before raw mode is entered.
 	Prompt io.Writer
+	// OnListForwards supplies live text for the ~# escape sequence.
+	OnListForwards func() string
+	// OnSuspend handles the ~^Z escape sequence in interactive mode.
+	OnSuspend func()
 }
 
 // New builds a client from validated options.
 func New(o Options) (*Client, error) {
 	if o.Config == nil {
 		return nil, errors.New("client: config is required")
+	}
+	if o.Config.URL != "" {
+		if u, err := parseTarget(o.Config.URL); err == nil {
+			if o.Config.Host == "" {
+				o.Config.Host = u.Hostname()
+			}
+			if o.Config.Port == 0 {
+				if p, perr := strconv.Atoi(u.Port()); perr == nil {
+					o.Config.Port = p
+				}
+			}
+			if u.Scheme == "https" {
+				o.Config.TLS = true
+			}
+		}
 	}
 	if o.Out == nil {
 		o.Out = os.Stdout
@@ -137,13 +168,15 @@ func New(o Options) (*Client, error) {
 		}
 	}
 	return &Client{
-		cfg:        o.Config,
-		log:        log,
-		out:        o.Out,
-		in:         o.In,
-		parser:     terminal.NewEscapeParser(keys...),
-		closed:     make(chan struct{}),
-		remoteExit: make(chan protocol.TerminalExitMsg, 1),
+		cfg:            o.Config,
+		log:            log,
+		out:            o.Out,
+		in:             o.In,
+		parser:         terminal.NewEscapeParser(keys...),
+		closed:         make(chan struct{}),
+		remoteExit:     make(chan protocol.TerminalExitMsg, 1),
+		onListForwards: o.OnListForwards,
+		onSuspend:      o.OnSuspend,
 	}, nil
 }
 
@@ -205,6 +238,14 @@ func (c *Client) Connect() error {
 		Client:   protocol.Name,
 		Version:  protocol.VersionString,
 		OS:       runtime.GOOS + "/" + runtime.GOARCH,
+		Features: []string{
+			protocol.FeatureExec,
+			protocol.FeatureFileOps,
+			protocol.FeatureForward,
+			protocol.FeaturePubKey,
+			protocol.FeatureHostKey,
+			protocol.FeatureResume,
+		},
 	}); err != nil {
 		return c.fail(err)
 	}
@@ -227,10 +268,50 @@ func (c *Client) authenticate(closeCode int, conn *wsx.Conn) error {
 	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
 		return c.fail(err)
 	}
-	// The server states its challenge first.
+	// The server states its challenge first (optionally preceded by hostkey
+	// auth_challenge containing the Ed25519 fingerprint and replay-protection nonce).
 	frame, err := c.readFrame()
 	if err != nil {
 		return err
+	}
+	var challengeNonce []byte
+	var serverOffersPubKey bool
+	if frame.Op == protocol.MessageAuthChallenge {
+		var hc protocol.AuthChallengeMsg
+		if err := protocol.DecodeControl(frame, &hc); err != nil {
+			return c.fail(err)
+		}
+		c.HostFingerprint = hc.HostFingerprint
+		if hc.HostFingerprint != "" {
+			hostID := c.knownHostID()
+			policy, err := hostkey.ParsePolicy(c.cfg.StrictHostKeyChecking)
+			if err != nil {
+				return c.fail(err)
+			}
+			kh := &hostkey.KnownHosts{Path: hostkey.DefaultKnownHostsPath()}
+			if err := kh.Check(hostID, hc.HostFingerprint, policy); err != nil {
+				c.log.Warn("host key check failed",
+					logging.F("host", hostID),
+					logging.F("fingerprint", hc.HostFingerprint),
+					logging.F("reason", err.Error()))
+				return c.fail(err)
+			}
+		}
+		if hc.Nonce != "" {
+			if raw, derr := base64.StdEncoding.DecodeString(hc.Nonce); derr == nil && len(raw) > 0 {
+				challengeNonce = raw
+			}
+		}
+		for _, m := range hc.Methods {
+			if strings.EqualFold(m, "pubkey") {
+				serverOffersPubKey = true
+				break
+			}
+		}
+		frame, err = c.readFrame()
+		if err != nil {
+			return err
+		}
 	}
 	if frame.Op != protocol.MessageAuthResult {
 		return c.fail(fmt.Errorf("expected an auth challenge, got %s", frame.Op))
@@ -240,19 +321,39 @@ func (c *Client) authenticate(closeCode int, conn *wsx.Conn) error {
 		return c.fail(err)
 	}
 
-	cred := c.credential(challenge.Error)
-	// Never put a secret on an unencrypted socket. The server would reject
-	// it, but by then a passive observer has already seen it.
-	if (cred.Password != "" || cred.Token != "") && !conn.IsTLS() {
-		return c.fail(fmt.Errorf("%w: use https:// or wss://", ErrInsecureAuth))
+	// Attempt Ed25519 pubkey challenge-response when advertised by server.
+	var authMsg *protocol.AuthMsg
+	if serverOffersPubKey && len(challengeNonce) > 0 {
+		if kp, path, ok := c.loadIdentityKey(challenge.Error); ok {
+			sig := hostkey.Sign(kp.Private, challengeNonce)
+			authMsg = &protocol.AuthMsg{
+				Type:      "auth",
+				Method:    "pubkey",
+				PublicKey: hostkey.FormatPublicKey(kp.Public, kp.Comment),
+				Signature: base64.StdEncoding.EncodeToString(sig),
+				Resume:    c.cfg.ResumeSession,
+			}
+			c.log.Debug("using Ed25519 pubkey auth", logging.F("identity", path))
+		}
 	}
-	if err := c.sendControl(&protocol.AuthMsg{
-		Type:     "auth",
-		Method:   cred.Method,
-		Password: cred.Password,
-		Token:    cred.Token,
-		Resume:   c.cfg.ResumeSession,
-	}); err != nil {
+
+	if authMsg == nil {
+		cred := c.credential(challenge.Error)
+		// Never put a secret on an unencrypted socket. The server would reject
+		// it, but by then a passive observer has already seen it.
+		if (cred.Password != "" || cred.Token != "") && !conn.IsTLS() {
+			return c.fail(fmt.Errorf("%w: use https:// or wss://", ErrInsecureAuth))
+		}
+		authMsg = &protocol.AuthMsg{
+			Type:     "auth",
+			Method:   cred.Method,
+			Password: cred.Password,
+			Token:    cred.Token,
+			Resume:   c.cfg.ResumeSession,
+		}
+	}
+	c.AuthMethod = authMsg.Method
+	if err := c.sendControl(authMsg); err != nil {
 		return c.fail(err)
 	}
 
@@ -391,6 +492,21 @@ func (c *Client) Start(size terminal.Size) error {
 	// Whatever happens from here, the terminal goes back the way it was.
 	defer c.restoreTerminal()
 
+	if c.cfg.RecordFile != "" {
+		rec, rerr := recording.Open(c.cfg.RecordFile, size.Cols, size.Rows, "hssh "+c.cfg.URL)
+		if rerr != nil {
+			c.conn.CloseWith(wsxCloseInternal, "recording failed")
+			return c.fail(fmt.Errorf("cannot open recording file %q: %w", c.cfg.RecordFile, rerr))
+		}
+		c.recorder = rec
+		defer func() {
+			if cerr := rec.Close(); cerr != nil {
+				c.log.Warn("recording close failed", logging.F("reason", cerr.Error()))
+			}
+			c.recorder = nil
+		}()
+	}
+
 	// Separate channels: signal.Notify delivers each signal to only one
 	// receiver, so sharing one channel between watchSize and writeLoop
 	// randomly dropped WINCH resizes and INT/TERM disconnects.
@@ -461,16 +577,34 @@ func (c *Client) writeLoop(sigs <-chan os.Signal) error {
 
 		n, err := c.in.Read(buf)
 		if n > 0 {
-			forward, disconnect := c.parser.Filter(buf[:n])
+			forward, action := c.parser.FilterEvent(buf[:n])
 			if len(forward) > 0 {
+				if c.recorder != nil {
+					_ = c.recorder.WriteEvent("i", forward)
+				}
 				if err := c.conn.WriteBinary(protocol.EncodePayload(protocol.PayloadInput, forward)); err != nil {
 					return c.fail(err)
 				}
 			}
-			if disconnect {
+			switch action {
+			case terminal.EscapeDisconnect:
 				c.log.Info("disconnect sequence pressed")
 				c.Disconnect("disconnect sequence")
 				return nil
+			case terminal.EscapeHelp:
+				_, _ = c.out.Write([]byte(terminal.EscapeHelpText))
+			case terminal.EscapeSuspend:
+				if c.onSuspend != nil {
+					c.onSuspend()
+				} else {
+					_, _ = c.out.Write([]byte("\r\n[hssh: suspend (~^Z) received — backgrounding raw PTY client is disabled; use ~. to disconnect]\r\n"))
+				}
+			case terminal.EscapeListForwards:
+				if c.onListForwards != nil {
+					_, _ = c.out.Write([]byte(c.onListForwards()))
+				} else {
+					_, _ = c.out.Write([]byte("\r\n[hssh: no active forwards on this terminal stream]\r\n"))
+				}
 			}
 		}
 		if err != nil {
@@ -501,6 +635,9 @@ func (c *Client) readLoop() {
 			// Raw terminal bytes go straight to the local tty. No filtering,
 			// no re-encoding: colours, cursor motion, alternate screen and
 			// UTF-8 all render natively.
+			if c.recorder != nil {
+				_ = c.recorder.WriteEvent("o", frame.Data)
+			}
 			if _, err := c.out.Write(frame.Data); err != nil {
 				c.log.Debug("stdout write failed", logging.F("reason", err.Error()))
 			}
@@ -604,8 +741,10 @@ func (c *Client) watchSize(sigs <-chan os.Signal, initial terminal.Size) {
 // Disconnect closes the session cleanly: a disconnect message, a WebSocket
 // close frame, then the socket.
 func (c *Client) Disconnect(reason string) {
-	_ = c.sendControl(&protocol.DisconnectMsg{Type: "disconnect", Reason: reason})
-	_ = c.conn.WriteClose(wsxCloseNormal, reason)
+	if c.conn != nil {
+		_ = c.sendControl(&protocol.DisconnectMsg{Type: "disconnect", Reason: reason})
+		_ = c.conn.WriteClose(wsxCloseNormal, reason)
+	}
 	c.shutdown()
 }
 
@@ -751,7 +890,8 @@ func (c *Client) dialError(target string, err error, resp *http.Response) *Conne
 		ce.Reason = opErr.Err.Error()
 		return ce
 	}
-	if x509Err, ok := err.(x509CertError); ok {
+	var x509Err x509CertError
+	if errors.As(err, &x509Err) {
 		ce.Reason = "TLS certificate verification failed: " + x509Err.Error()
 		ce.Hint = "Point --ca at your CA bundle, or use --insecure for a lab host."
 		return ce
@@ -769,6 +909,55 @@ func portOf(target string) string {
 		return u.Port()
 	}
 	return "8080"
+}
+
+func (c *Client) knownHostID() string {
+	host := c.cfg.Host
+	port := c.cfg.Port
+	if u, err := parseTarget(c.cfg.URL); err == nil {
+		if host == "" {
+			host = u.Hostname()
+		}
+		if port == 0 {
+			if p, perr := strconv.Atoi(u.Port()); perr == nil {
+				port = p
+			}
+		}
+	}
+	if port > 0 {
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return host
+}
+
+// loadIdentityKey loads an Ed25519 private key for challenge-response auth.
+// When IdentityFile is not explicitly set, ~/.hssh/id_ed25519 is only tried if
+// the server requires auth (not AuthNone) so unauthenticated sessions stay
+// untouched and no unexpected identity is revealed.
+func (c *Client) loadIdentityKey(challenge string) (*hostkey.KeyPair, string, bool) {
+	explicit := c.cfg.IdentityFile
+	if explicit != "" {
+		kp, err := hostkey.LoadPrivateKey(explicit)
+		if err != nil {
+			c.log.Warn("could not load identity file", logging.F("path", explicit), logging.F("reason", err.Error()))
+			return nil, "", false
+		}
+		return kp, explicit, true
+	}
+	lower := strings.ToLower(challenge)
+	if strings.Contains(lower, auth.MethodNone) && !strings.Contains(lower, auth.MethodPassword) && !strings.Contains(lower, auth.MethodToken) {
+		return nil, "", false
+	}
+	// If user explicitly provided password/token, prefer those unless IdentityFile was set.
+	if c.cfg.Password != "" || c.cfg.Token != "" {
+		return nil, "", false
+	}
+	def := hostkey.DefaultKeyPath()
+	kp, err := hostkey.LoadPrivateKey(def)
+	if err != nil {
+		return nil, "", false
+	}
+	return kp, def, true
 }
 
 func shortID(id string) string {

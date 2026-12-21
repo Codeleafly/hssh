@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -62,9 +63,28 @@ type HostConfig struct {
 	// Public selects the tunnel backend for a public URL. Empty/local means
 	// serve on --host/--port only (the default). See internal/tunnel.
 	Public string
+	// TCPAddr optionally binds an additional native framed TCP/TLS listener.
+	TCPAddr string
 	// TunnelToken is the API token for providers that need one (ngrok).
 	// Never logged; flag > HSSH_TUNNEL_TOKEN env > file.
 	TunnelToken string
+
+	// AuthorizedKeys overrides ~/.hssh/authorized_keys for Ed25519 pubkey auth.
+	AuthorizedKeys string
+	// HostKeyFile overrides ~/.hssh/host_ed25519_key.
+	HostKeyFile string
+	// AuditLog overrides ~/.hssh/audit.jsonl.
+	AuditLog string
+	// DisableExec / DisableFileOps / DisableForward disable optional subsystems.
+	DisableExec    bool
+	DisableFileOps bool
+	DisableForward bool
+	// ReadOnly enforces RBAC RoleReadOnly across sessions, exec, fileops, forward, and kill.
+	ReadOnly bool
+	// MaxUploadSize caps single-file transfer size in bytes (0 = default 512 MiB).
+	MaxUploadSize int64
+	// RateLimitPerMin caps per-IP connection/auth rate per minute (0 = disabled).
+	RateLimitPerMin int
 
 	// configFile records where the settings came from, for diagnostics.
 	configFile string
@@ -114,6 +134,13 @@ type ClientConfig struct {
 	Rows       int
 	LogLevel   string
 	Timeout    time.Duration
+
+	// IdentityFile is an optional Ed25519 private key path for pubkey auth.
+	IdentityFile string
+	// StrictHostKeyChecking controls known_hosts verification ("yes", "accept-new", "no").
+	StrictHostKeyChecking string
+	// RecordFile optionally records the interactive terminal session in asciinema v2 JSONL.
+	RecordFile string
 }
 
 // Validation errors.
@@ -166,6 +193,12 @@ func (c *HostConfig) Validate() error {
 	}
 	if c.OutputBuffer > 256<<20 {
 		return errors.New("--output-buffer is unreasonably large (max 256M)")
+	}
+	if c.MaxUploadSize < 0 {
+		return errors.New("--max-upload-size must not be negative")
+	}
+	if c.RateLimitPerMin < 0 {
+		return errors.New("--rate-limit must not be negative")
 	}
 	if c.MaxFrameSize < 1024 {
 		c.MaxFrameSize = 1 << 20 // 1 MiB, matches wsx.DefaultLimits
@@ -245,7 +278,7 @@ func ParseSize(in string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid size %q", strings.TrimSpace(in))
 	}
-	if n < 0 {
+	if n < 0 || n > math.MaxInt/mult {
 		return 0, fmt.Errorf("invalid size %q", strings.TrimSpace(in))
 	}
 	return n * mult, nil
