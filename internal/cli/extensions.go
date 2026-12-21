@@ -82,17 +82,29 @@ func (a *App) runKeygen(argv []string) int {
 // runExec runs a single non-interactive command with separate stdout/stderr.
 func (a *App) runExec(argv []string) int {
 	spec := connectFlags.Merge(FlagSpec{Values: []string{"cwd", "exec-timeout"}})
-	f, err := Parse(argv, spec)
+	f, err := ParseStopAfter(argv, spec, func(f *Flags) bool {
+		// Once target and command name are collected, pass all remaining
+		// tokens (like `-la`) verbatim to the remote command.
+		need := 2
+		if f.Has("url") || f.Has("server") {
+			need = 1
+		}
+		return len(f.Args()) >= need
+	})
 	if err != nil {
 		a.errf("%v", err)
 		return 2
 	}
-	target := f.String("url", f.Arg(0))
-	if target == "" || len(f.Args()) < 2 {
+	hasURLFlag := f.Has("url") || f.Has("server")
+	target := f.String("url", f.String("server", f.Arg(0)))
+	execArgs := f.Args()
+	if !hasURLFlag && len(execArgs) > 0 {
+		execArgs = execArgs[1:]
+	}
+	if target == "" || len(execArgs) < 1 {
 		a.errf("usage: hssh exec <target> <command...>")
 		return 2
 	}
-	execArgs := f.Args()[1:]
 	cmdStr := execArgs[0]
 	var cmdArgs []string
 	if len(execArgs) > 1 {

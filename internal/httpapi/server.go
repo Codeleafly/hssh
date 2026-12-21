@@ -8,6 +8,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -203,6 +204,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
+	if !s.authorizeMetrics(w, r) {
+		return
+	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(dashboardHTML))
@@ -212,6 +216,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if !s.authorizeMetrics(w, r) {
 		return
 	}
 	var ms runtime.MemStats
@@ -229,6 +236,56 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"goos":              runtime.GOOS,
 		"goarch":            runtime.GOARCH,
 	})
+}
+
+// authorizeMetrics protects /metrics, /api/metrics, and /dashboard so runtime
+// internals are not exposed to unauthenticated remote callers by default.
+func (s *Server) authorizeMetrics(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.EnableMetrics {
+		return true
+	}
+	switch s.cfg.AuthMode {
+	case config.AuthToken:
+		if !isLoopbackRequest(r) && r.TLS == nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "metrics require TLS or loopback when token auth is enabled"})
+			return false
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if got == r.Header.Get("Authorization") || s.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="hssh"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+			return false
+		}
+		return true
+	case config.AuthPassword:
+		if !isLoopbackRequest(r) && r.TLS == nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "metrics require TLS or loopback when password auth is enabled"})
+			return false
+		}
+		_, pass, ok := r.BasicAuth()
+		if !ok || s.cfg.Password == "" || subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.Password)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Basic realm="hssh"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+			return false
+		}
+		return true
+	default:
+		if isLoopbackRequest(r) {
+			return true
+		}
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "metrics disabled for remote callers (configure auth or --enable-metrics)"})
+		return false
+	}
+}
+
+func isLoopbackRequest(r *http.Request) bool {
+	// Never trust X-Forwarded-For here: only the direct peer socket address.
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // HealthResponse is the JSON body of GET /health. The shape is part of the

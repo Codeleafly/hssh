@@ -165,14 +165,22 @@ func TestWellKnownEndpoints(t *testing.T) {
 }
 
 func TestNormalizeAuthority(t *testing.T) {
-	if normalizeAuthority("Host:80", "80") != "host:80" {
-		t.Fatalf("normalizeAuthority = %q", normalizeAuthority("Host:80", "80"))
+	cases := []struct {
+		in, def, want string
+	}{
+		{"Host:80", "80", "host:80"},
+		{"host", "80", "host:80"},
+		{"host", "443", "host:443"},
+		{"[::1]", "80", "[::1]:80"},
+		{"[::1]:8080", "80", "[::1]:8080"},
+		{"::1", "80", "[::1]:80"},
+		{"[2001:db8::1]", "443", "[2001:db8::1]:443"},
+		{"[2001:DB8::1]:", "443", "[2001:db8::1]:443"},
 	}
-	if normalizeAuthority("host", "80") != "host:80" {
-		t.Fatalf("a missing port should take the scheme default, got %q", normalizeAuthority("host", "80"))
-	}
-	if normalizeAuthority("host", "443") != "host:443" {
-		t.Fatalf("https default port = %q", normalizeAuthority("host", "443"))
+	for _, tc := range cases {
+		if got := normalizeAuthority(tc.in, tc.def); got != tc.want {
+			t.Errorf("normalizeAuthority(%q, %q) = %q, want %q", tc.in, tc.def, got, tc.want)
+		}
 	}
 }
 

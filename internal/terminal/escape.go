@@ -27,6 +27,10 @@ var (
 // to match any sequence, they are flushed to the output immediately.
 type EscapeParser struct {
 	seqs [][]byte
+	// enableTilde turns on OpenSSH-style line-start tilde escapes (~., ~?, ~^Z,
+	// ~#, ~~). Enabled only when using defaults or when a configured disconnect
+	// sequence begins with '~'.
+	enableTilde bool
 	// carry holds bytes that might still become a match.
 	carry []byte
 	// col is the cursor column on the current input line. It drives the
@@ -74,13 +78,20 @@ func controlChar(name, original string) ([]byte, error) {
 
 // NewEscapeParser builds a parser for the given sequences.
 func NewEscapeParser(seqs ...[]byte) *EscapeParser {
-	if len(seqs) == 0 {
+	isDefault := len(seqs) == 0
+	if isDefault {
 		seqs = DefaultDisconnectKeys
 	}
-	p := &EscapeParser{seqs: make([][]byte, 0, len(seqs))}
+	p := &EscapeParser{
+		seqs:        make([][]byte, 0, len(seqs)),
+		enableTilde: isDefault,
+	}
 	for _, s := range seqs {
 		if len(s) > 0 {
 			p.seqs = append(p.seqs, append([]byte(nil), s...))
+			if s[0] == '~' {
+				p.enableTilde = true
+			}
 		}
 	}
 	return p
@@ -242,7 +253,7 @@ func (p *EscapeParser) FilterEvent(data []byte) (forward []byte, action EscapeAc
 	out := make([]byte, 0, len(buf))
 	i := 0
 	for i < len(buf) {
-		if p.lineStart() && buf[i] == '~' {
+		if p.enableTilde && p.lineStart() && buf[i] == '~' {
 			if i+1 >= len(buf) {
 				p.carry = append(p.carry, '~')
 				break

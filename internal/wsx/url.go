@@ -107,7 +107,7 @@ func equalAuthority(a, b, defaultPort string) bool {
 func normalizeAuthority(s, defaultPort string) string {
 	host, port, err := net.SplitHostPort(s)
 	if err != nil {
-		return strings.ToLower(net.JoinHostPort(s, defaultPort))
+		return strings.ToLower(net.JoinHostPort(strings.Trim(s, "[]"), defaultPort))
 	}
 	if port == "" {
 		port = defaultPort

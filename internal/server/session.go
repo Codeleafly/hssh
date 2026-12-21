@@ -54,7 +54,7 @@ func (h *Host) runSession(conn *wsx.Conn, r *http.Request) error {
 
 	// ---- Step 2: authentication negotiation ------------------------------
 	secure := conn.IsTLS()
-	resume, authMethod, err := h.exchangeAuth(conn, hello, log, secure, remote)
+	resume, authMethod, actor, err := h.exchangeAuth(conn, hello, log, secure, remote)
 	if err != nil {
 		if errors.Is(err, errInvalidSessionID) {
 			_ = h.sendError(conn, protocol.ErrCodeProtocol, err.Error())
@@ -78,14 +78,24 @@ func (h *Host) runSession(conn *wsx.Conn, r *http.Request) error {
 		return h.resumeSession(conn, remote, resume.SessionID, log)
 	}
 
-	// ---- Step 3: allocate a session and a PTY ----------------------------
-	// NOTE: the handshake deadline stays armed through terminal_start so an
-	// authenticated client cannot hold a session-table slot open by staying
-	// silent. It is cleared only after readTerminalStart succeeds.
+	// ---- Step 3: read terminal_start, session-table query, or extension op
+	// NOTE: We intentionally read this frame BEFORE calling h.mgr.Create so
+	// introspection (`hssh sessions`) and extension connections (exec, ls,
+	// rpc, info, forward) never consume --max-sessions slots or appear as
+	// phantom "(this one)" entries in the session table.
+	start, extHandled, err := h.readTerminalStartOrExt(conn, actor, log)
+	if extHandled {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// ---- Step 4: allocate a session and a PTY ----------------------------
 	sess, err := h.mgr.Create(sessions.Options{
 		Client: remote,
-		Cols:   80,
-		Rows:   24,
+		Cols:   start.Cols,
+		Rows:   start.Rows,
 		Auth:   h.verifier.Challenge(),
 	})
 	if err != nil {
@@ -118,22 +128,13 @@ func (h *Host) runSession(conn *wsx.Conn, r *http.Request) error {
 			}
 			return
 		}
-		// No live session yet (handshake / terminal_start failed): nothing
-		// could have resumed it, so remove unconditionally.
+		// No live session yet (startPTY failed): nothing could have resumed
+		// it, so remove unconditionally.
 		if _, rmErr := h.mgr.Remove(sess.ID()); rmErr != nil {
 			slog.Debug("session remove", logging.F("reason", rmErr.Error()))
 		}
 		slog.Info("client disconnected")
 	}()
-
-	// ---- Step 4: terminal start, session-table query, or extension op ----
-	start, extHandled, err := h.readTerminalStartOrExt(conn, sess, slog)
-	if extHandled {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
 	_ = conn.ClearReadDeadline()
 
 	sink := newWSSink(conn, h.limits.MaxFrameBytes)
@@ -214,8 +215,14 @@ func hasFeature(hello *protocol.HelloMsg, feat string) bool {
 }
 
 // exchangeAuth performs the credential exchange and returns the session id the
-// client asked to resume, if any, along with the authenticated method name.
-func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *logging.Logger, secure bool, actor string) (*resumeRequest, string, error) {
+// client asked to resume (if any), the authenticated method name, and the
+// resolved audit actor identity (client IP, plus key fingerprint for pubkey).
+//
+// Note: Ed25519 challenge-response avoids transmitting a secret credential,
+// but over plain HTTP/WS all post-auth PTY, exec, and file traffic is
+// plaintext. A warning is logged whenever pubkey auth succeeds without TLS.
+func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *logging.Logger, secure bool, remote string) (*resumeRequest, string, string, error) {
+	actor := remote
 	var nonce []byte
 	if h.hostKey != nil && (hasFeature(hello, protocol.FeatureHostKey) || hasFeature(hello, protocol.FeaturePubKey)) {
 		nonce = make([]byte, 32)
@@ -231,7 +238,7 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *loggi
 			Nonce:           base64.StdEncoding.EncodeToString(nonce),
 			Methods:         methods,
 		}); err != nil {
-			return nil, "", err
+			return nil, "", actor, err
 		}
 	}
 
@@ -242,42 +249,48 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *loggi
 		Error:    "authentication required: " + h.verifier.Challenge(),
 		Protocol: protocol.Version,
 	}); err != nil {
-		return nil, "", err
+		return nil, "", actor, err
 	}
 
 	frame, err := h.readFrame(conn)
 	if err != nil {
-		return nil, "", err
+		return nil, "", actor, err
 	}
 	if frame.Op != protocol.MessageAuth {
 		_ = h.sendError(conn, protocol.ErrCodeProtocol, "expected an auth message")
-		return nil, "", fmt.Errorf("%w: got %s", protocol.ErrBadJSON, frame.Op)
+		return nil, "", actor, fmt.Errorf("%w: got %s", protocol.ErrBadJSON, frame.Op)
 	}
 	var msg protocol.AuthMsg
 	if err := protocol.DecodeControl(frame, &msg); err != nil {
-		return nil, "", err
+		return nil, "", actor, err
 	}
 
 	method := auth.SafeMethodName(msg.Method)
 	if method == "pubkey" {
 		if len(nonce) == 0 {
-			return nil, "", auth.ErrFailed
+			return nil, "", actor, auth.ErrFailed
 		}
 		pub, _, err := hostkey.ParsePublicKey(msg.PublicKey)
 		if err != nil {
-			return nil, "", auth.ErrFailed
+			return nil, "", actor, auth.ErrFailed
 		}
+		fp := hostkey.Fingerprint(pub)
 		sig, err := base64.StdEncoding.DecodeString(msg.Signature)
 		if err != nil || !hostkey.Verify(pub, nonce, sig) {
 			log.Warn("pubkey signature verification failed")
-			h.recordAudit("auth", actor, "pubkey", false)
-			return nil, "", auth.ErrFailed
+			h.recordAudit("auth", actor+" ["+fp+"]", "pubkey", false)
+			return nil, "", actor, auth.ErrFailed
 		}
 		authorized, err := hostkey.LoadAuthorizedKeys(h.authorizedKeysPath())
 		if err != nil || !hostkey.IsAuthorized(pub, authorized) {
 			log.Warn("pubkey not in authorized_keys")
-			h.recordAudit("auth", actor, "pubkey", false)
-			return nil, "", auth.ErrFailed
+			h.recordAudit("auth", actor+" ["+fp+"]", "pubkey", false)
+			return nil, "", actor, auth.ErrFailed
+		}
+		actor = actor + " [" + fp + "]"
+		if !secure {
+			log.Warn("pubkey authentication completed over unencrypted transport; post-auth PTY traffic is plaintext (enable TLS for confidentiality)",
+				logging.F("actor", actor))
 		}
 	} else {
 		cred := auth.Credential{
@@ -290,7 +303,7 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *loggi
 			// "wrong password" from "wrong username" from "unknown method".
 			log.Warn("authentication failed", logging.F("method", cred.Method))
 			h.recordAudit("auth", actor, cred.Method, false)
-			return nil, "", auth.ErrFailed
+			return nil, "", actor, auth.ErrFailed
 		}
 	}
 	h.recordAudit("auth", actor, method, true)
@@ -303,7 +316,7 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *loggi
 		OK:       true,
 		Protocol: protocol.Version,
 	}); err != nil {
-		return nil, "", err
+		return nil, "", actor, err
 	}
 	// Only a 128-bit id of the right shape is even considered for a resume.
 	// A non-empty but malformed id is a client bug: fail fast with a friendly
@@ -311,11 +324,11 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *loggi
 	// waiting for terminal_start (which caused a 15s i/o timeout).
 	if id := msg.Resume; id != "" {
 		if !validSessionID(id) {
-			return nil, "", fmt.Errorf("%w: %q", errInvalidSessionID, id)
+			return nil, "", actor, fmt.Errorf("%w: %q", errInvalidSessionID, id)
 		}
-		return &resumeRequest{SessionID: id}, method, nil
+		return &resumeRequest{SessionID: id}, method, actor, nil
 	}
-	return nil, method, nil
+	return nil, method, actor, nil
 }
 
 // validSessionID rejects anything that is not exactly 32 lowercase hex
@@ -338,13 +351,13 @@ func validSessionID(id string) bool {
 // A client that only wants to inspect the host (the `hssh sessions` command)
 // sends sessions_request instead. That is answered and the connection is then
 // closed, so an introspection client never allocates a PTY.
-func (h *Host) readTerminalStartOrExt(conn *wsx.Conn, sess *sessions.Session, log *logging.Logger) (*protocol.TerminalStartMsg, bool, error) {
+func (h *Host) readTerminalStartOrExt(conn *wsx.Conn, actor string, log *logging.Logger) (*protocol.TerminalStartMsg, bool, error) {
 	frame, err := h.readFrame(conn)
 	if err != nil {
 		return nil, false, err
 	}
 	if frame.Op == protocol.MessageSessionsRequest {
-		if err := h.sendControl(conn, h.sessionListMsg(sess.ID())); err != nil {
+		if err := h.sendControl(conn, h.sessionListMsg("")); err != nil {
 			return nil, false, err
 		}
 		conn.CloseWith(wsxCloseNormal, "session table delivered")
@@ -354,7 +367,7 @@ func (h *Host) readTerminalStartOrExt(conn *wsx.Conn, sess *sessions.Session, lo
 		frame.Op == protocol.MessageFileRequest ||
 		frame.Op == protocol.MessageFwdOpen ||
 		frame.Op == protocol.MessageRPCRequest {
-		err := h.serveExtensionSession(conn, frame, log)
+		err := h.serveExtensionSession(conn, frame, actor, log)
 		if errors.Is(err, errExtHandled) {
 			return nil, true, nil
 		}
@@ -704,7 +717,7 @@ func (h *Host) sessionListMsg(selfID string) *protocol.SessionsListMsg {
 	}
 	for _, i := range infos {
 		out.Sessions = append(out.Sessions, protocol.SessionEntry{
-			Self:     i.ID == selfID,
+			Self:     selfID != "" && i.ID == selfID,
 			ID:       i.ID,
 			Client:   i.Client,
 			Shell:    i.Shell,

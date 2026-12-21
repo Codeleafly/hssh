@@ -9,12 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/hssh/hssh/internal/protocol"
 )
 
 // DefaultBlockSize is the block size for delta synchronization [FILE-002].
 const DefaultBlockSize = 16 << 10 // 16 KiB
+
+// MaxBlockSize caps accepted delta block size to prevent huge buffer allocation.
+const MaxBlockSize = 16 << 20 // 16 MiB
 
 // BlockSig identifies one fixed-size block of a destination file.
 type BlockSig struct {
@@ -138,10 +142,108 @@ func ApplyDeltaLimit(basis []byte, plan DeltaPlan, maxBytes int64) ([]byte, erro
 		}
 	}
 	sum := sha256.Sum256(out)
-	if plan.SHA256 != "" && hex.EncodeToString(sum[:]) != plan.SHA256 {
+	if plan.SHA256 != "" && !strings.EqualFold(hex.EncodeToString(sum[:]), plan.SHA256) {
 		return nil, errors.New("fileops: reconstructed delta SHA-256 mismatch")
 	}
 	return out, nil
+}
+
+// ApplyDeltaStream reconstructs a target file from a random-access basis reader
+// into dst using bounded memory (one block buffer), enforcing maxBytes and
+// requiring a matching non-empty plan.SHA256.
+func ApplyDeltaStream(basis io.ReaderAt, basisSize int64, dst io.Writer, plan DeltaPlan, maxBytes int64) (int64, string, error) {
+	wantSHA := strings.TrimSpace(plan.SHA256)
+	if wantSHA == "" {
+		return 0, "", errors.New("fileops: delta plan missing required sha256")
+	}
+	bs := plan.BlockSize
+	if bs <= 0 {
+		bs = DefaultBlockSize
+	}
+	if bs > MaxBlockSize {
+		return 0, "", errors.New("fileops: delta block size exceeds limit")
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxFileBytes
+	}
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(dst, hasher)
+	var buf []byte
+	var written int64
+	bs64 := int64(bs)
+
+	for _, op := range plan.Ops {
+		if op.CopyIndex >= 0 {
+			if basis == nil || basisSize <= 0 {
+				return written, "", errors.New("fileops: delta copy index out of range")
+			}
+			// Guard against int64 overflow on op.CopyIndex * bs.
+			if int64(op.CopyIndex) > (basisSize-1)/bs64 {
+				return written, "", errors.New("fileops: delta copy index out of range")
+			}
+			start := int64(op.CopyIndex) * bs64
+			end := start + bs64
+			if end > basisSize {
+				end = basisSize
+			}
+			chunkLen := end - start
+			if chunkLen > maxBytes-written {
+				return written, "", ErrTooLarge
+			}
+			if buf == nil {
+				bufSize := bs64
+				if basisSize < bufSize {
+					bufSize = basisSize
+				}
+				buf = make([]byte, bufSize)
+			}
+			chunk := buf[:chunkLen]
+			if _, err := basis.ReadAt(chunk, start); err != nil {
+				return written, "", err
+			}
+			n, err := mw.Write(chunk)
+			written += int64(n)
+			if err != nil {
+				return written, "", err
+			}
+		} else {
+			if int64(len(op.Data)) > maxBytes-written {
+				return written, "", ErrTooLarge
+			}
+			if len(op.Data) > 0 {
+				n, err := mw.Write(op.Data)
+				written += int64(n)
+				if err != nil {
+					return written, "", err
+				}
+			}
+		}
+	}
+
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(gotSHA, wantSHA) {
+		return written, "", errors.New("fileops: reconstructed delta SHA-256 mismatch")
+	}
+	return written, gotSHA, nil
+}
+
+// ApplyDeltaFile applies plan to basisPath and streams the reconstructed output
+// to dst, enforcing maxBytes and requiring a valid SHA-256 digest.
+func ApplyDeltaFile(basisPath string, dst io.Writer, plan DeltaPlan, maxBytes int64) (int64, string, error) {
+	f, err := os.Open(basisPath)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if fi.IsDir() {
+		return 0, "", errors.New("fileops: cannot apply delta to a directory")
+	}
+	return ApplyDeltaStream(f, fi.Size(), dst, plan, maxBytes)
 }
 
 // WalkDir returns a sorted recursive manifest of files/dirs under p within s.Root.

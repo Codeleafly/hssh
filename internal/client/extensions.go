@@ -301,6 +301,16 @@ func (c *Client) FilePut(localPath, remotePath string) (int64, string, error) {
 			offset += int64(n)
 		}
 		if rerr == io.EOF {
+			if n == 0 {
+				if err := c.sendControl(&protocol.FileDataMsg{
+					Type:   "file_data",
+					ID:     id,
+					Offset: offset,
+					EOF:    true,
+				}); err != nil {
+					return 0, "", err
+				}
+			}
 			break
 		}
 		if rerr != nil {
@@ -324,6 +334,7 @@ func (c *Client) RunForward(ctx context.Context, specs []forward.Spec, logFn fun
 		streams  = make(map[uint32]net.Conn)
 		openedCh = make(map[uint32]chan protocol.FwdOpenedMsg)
 		rTargets = make(map[string]string)
+		rPending = make(map[uint32]string)
 		listeners []net.Listener
 		wmu      sync.Mutex
 	)
@@ -485,9 +496,15 @@ func (c *Client) RunForward(ctx context.Context, specs []forward.Spec, logFn fun
 			rTargets[sp.BindAddr] = sp.TargetAddr
 			mu.Unlock()
 			sid := nextID.Add(1)
+			mu.Lock()
+			rPending[sid] = sp.TargetAddr
+			mu.Unlock()
 			go func() {
 				res, err := openRemote(sid, "remote-listen", sp.BindAddr)
 				if err != nil || !res.OK {
+					mu.Lock()
+					delete(rPending, sid)
+					mu.Unlock()
 					if logFn != nil {
 						logFn(fmt.Sprintf("remote forward %s failed: %v %s", sp.BindAddr, err, res.Error))
 					}
@@ -495,6 +512,7 @@ func (c *Client) RunForward(ctx context.Context, specs []forward.Spec, logFn fun
 				}
 				mu.Lock()
 				rTargets[res.Address] = sp.TargetAddr
+				delete(rPending, sid)
 				mu.Unlock()
 				if logFn != nil {
 					logFn(fmt.Sprintf("remote forward %s -> %s", res.Address, sp.TargetAddr))
@@ -518,6 +536,12 @@ func (c *Client) RunForward(ctx context.Context, specs []forward.Spec, logFn fun
 			var m protocol.FwdOpenedMsg
 			if protocol.DecodeControl(frame, &m) == nil {
 				mu.Lock()
+				if m.OK && m.Address != "" {
+					if target, ok := rPending[m.StreamID]; ok {
+						rTargets[m.Address] = target
+						delete(rPending, m.StreamID)
+					}
+				}
 				ch := openedCh[m.StreamID]
 				mu.Unlock()
 				if ch != nil {
@@ -531,6 +555,10 @@ func (c *Client) RunForward(ctx context.Context, specs []forward.Spec, logFn fun
 				target := rTargets[m.Address]
 				mu.Unlock()
 				go func(sid uint32, target string) {
+					if target == "" {
+						_ = send(&protocol.FwdCloseMsg{Type: "fwd_close", StreamID: sid, Reason: "unknown remote forward target"})
+						return
+					}
 					nc, err := net.DialTimeout("tcp", target, 10*time.Second)
 					if err != nil {
 						_ = send(&protocol.FwdCloseMsg{Type: "fwd_close", StreamID: sid, Reason: err.Error()})

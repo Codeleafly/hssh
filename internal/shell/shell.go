@@ -70,6 +70,76 @@ func DefaultEnv(extra map[string]string) []string {
 	return out
 }
 
+// FilterClientEnv removes invalid or dangerous environment variable keys
+// supplied by a remote client (such as dynamic linker overrides, PATH/shell
+// injection vars, and HSSH/tunnel secrets). It returns the safe subset and the
+// list of rejected key names (never values).
+func FilterClientEnv(in map[string]string) (allowed map[string]string, rejected []string) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	blockedPrefixes := []string{
+		"LD_", "DYLD_", "HSSH_", "NGROK_", "CLOUDFLARE_", "ZROK_",
+	}
+	blockedExact := map[string]bool{
+		"PATH": true, "IFS": true, "BASH_ENV": true, "ENV": true,
+		"PROMPT_COMMAND": true, "SHELLOPTS": true, "BASHOPTS": true,
+		"GCONV_PATH": true, "HOSTALIASES": true, "LOCALDOMAIN": true,
+		"RES_OPTIONS": true, "TMPDIR": true, "TEMP": true, "TMP": true,
+		"CDPATH": true, "GLOBIGNORE": true, "PS4": true,
+		"HOME": true, "SHELL": true, "USER": true, "LOGNAME": true,
+		"PWD": true, "OLDPWD": true,
+		"ZDOTDIR": true, "FPATH": true, "MANPATH": true, "NLSPATH": true,
+		"LOCPATH": true, "TZDIR": true, "PERL5OPT": true, "PERL5LIB": true,
+		"PYTHONSTARTUP": true, "PYTHONPATH": true, "RUBYOPT": true,
+		"NODE_OPTIONS": true, "CLASSPATH": true,
+	}
+	allowed = make(map[string]string, len(in))
+	for k, v := range in {
+		if !isValidEnvKey(k) || strings.IndexByte(v, 0) >= 0 {
+			rejected = append(rejected, k)
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if blockedExact[upper] {
+			rejected = append(rejected, k)
+			continue
+		}
+		blocked := false
+		for _, pfx := range blockedPrefixes {
+			if strings.HasPrefix(upper, pfx) {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			rejected = append(rejected, k)
+			continue
+		}
+		allowed[k] = v
+	}
+	sort.Strings(rejected)
+	return allowed, rejected
+}
+
+func isValidEnvKey(k string) bool {
+	if len(k) == 0 || len(k) > 128 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 // HomeDir returns the user's home directory with a sensible fallback, used as
 // the default session working directory.
 func HomeDir() string {

@@ -349,6 +349,34 @@ func TestShortID(t *testing.T) {
 	}
 }
 
+type failingSink struct {
+	err error
+}
+
+func (f *failingSink) WriteOutput([]byte) error { return f.err }
+func (f *failingSink) SendControl(any) error    { return nil }
+func (f *failingSink) Buffered() int            { return 0 }
+
+func TestWriteOutputErrorClosesWithoutDeadlock(t *testing.T) {
+	sink := &failingSink{err: errors.New("broken pipe")}
+	ts := newTestSession(t, sink, DefaultPumpConfig())
+
+	_, _ = ts.WriteInput([]byte("echo TRIGGER_WRITE_ERR\n"))
+	waitFor(t, 5*time.Second, func() bool { return ts.Closed() })
+
+	// Calling Close() after writePump triggered async close must return promptly.
+	done := make(chan struct{})
+	go func() {
+		ts.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() deadlocked after WriteOutput error")
+	}
+}
+
 // contains reports whether s contains sub. Terminal output arrives in
 // unpredictable chunks, so assertions match on content rather than on framing.
 func contains(s, sub string) bool { return strings.Contains(s, sub) }

@@ -276,6 +276,35 @@ func TestLoadHostFileNoFileIsFine(t *testing.T) {
 	}
 }
 
+func TestLoadHostFileRejectsTypeMismatches(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"string port", `{"port": "8080"}`},
+		{"float port", `{"port": 8080.5}`},
+		{"string readonly", `{"readonly": "true"}`},
+		{"int host", `{"host": 123}`},
+		{"bool auth", `{"auth": true}`},
+		{"string max_sessions", `{"max_sessions": "5"}`},
+		{"bool enable_metrics", `{"enable_metrics": "yes"}`},
+		{"object output_buffer", `{"output_buffer": {"n": 1}}`},
+		{"bool idle_timeout", `{"idle_timeout": true}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "host.json")
+			if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HSSH_CONFIG", p)
+			if _, err := LoadHostFile(&HostConfig{}); err == nil {
+				t.Fatalf("expected type mismatch error for %s", tc.body)
+			}
+		})
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }
