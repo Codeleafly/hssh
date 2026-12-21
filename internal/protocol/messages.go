@@ -21,11 +21,13 @@ type HelloMsg struct {
 
 // AuthMsg carries credentials. The body is never logged.
 type AuthMsg struct {
-	Type     string `json:"type"`   // "auth"
-	Method   string `json:"method"` // "none" | "password" | "token"
-	Password string `json:"password,omitempty"`
-	Token    string `json:"token,omitempty"`
-	Resume   string `json:"resume,omitempty"` // optional session id for reattach
+	Type      string `json:"type"`   // "auth"
+	Method    string `json:"method"` // "none" | "password" | "token" | "pubkey"
+	Password  string `json:"password,omitempty"`
+	Token     string `json:"token,omitempty"`
+	PublicKey string `json:"public_key,omitempty"` // "<type> <base64>"
+	Signature string `json:"signature,omitempty"`  // base64 Ed25519 signature over nonce
+	Resume    string `json:"resume,omitempty"`     // optional session id for reattach
 }
 
 // AuthResultMsg reports the outcome of authentication.

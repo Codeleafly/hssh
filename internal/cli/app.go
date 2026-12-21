@@ -16,13 +16,13 @@ import (
 	"github.com/hssh/hssh/internal/client"
 	"github.com/hssh/hssh/internal/config"
 	"github.com/hssh/hssh/internal/logging"
+	"github.com/hssh/hssh/internal/netres"
 	"github.com/hssh/hssh/internal/protocol"
 	"github.com/hssh/hssh/internal/server"
 	"github.com/hssh/hssh/internal/sessions"
 	"github.com/hssh/hssh/internal/terminal"
 	"github.com/hssh/hssh/internal/tunnel"
 	"github.com/hssh/hssh/internal/ui"
-	"golang.org/x/term"
 )
 
 // App is the hssh command line application.
@@ -66,6 +66,50 @@ func (a *App) Run(argv []string) int {
 		return a.runConnect(rest)
 	case "sessions":
 		return a.runSessions(rest)
+	case "keygen":
+		return a.runKeygen(rest)
+	case "exec":
+		return a.runExec(rest)
+	case "ls":
+		return a.runLS(rest)
+	case "get":
+		return a.runGet(rest)
+	case "put":
+		return a.runPut(rest)
+	case "sftp":
+		return a.runSFTP(rest)
+	case "forward":
+		return a.runForward(rest)
+	case "rpc":
+		return a.runRPC(rest)
+	case "sync":
+		return a.runSync(rest)
+	case "audit-verify":
+		return a.runAuditVerify(rest)
+	case "known-hosts":
+		return a.runKnownHosts(rest)
+	case "config":
+		return a.runConfig(rest)
+	case "profile":
+		return a.runProfile(rest)
+	case "kill":
+		return a.runKill(rest)
+	case "info":
+		return a.runInfo(rest)
+	case "diag":
+		return a.runDiag(rest)
+	case "cp":
+		return a.runCP(rest)
+	case "replay-verify":
+		return a.runReplayVerify(rest)
+	case "mkdir":
+		return a.runMkdir(rest)
+	case "rm":
+		return a.runRm(rest)
+	case "mv":
+		return a.runMv(rest)
+	case "stat":
+		return a.runStat(rest)
 	case "version":
 		a.printVersion()
 		return 0
@@ -92,6 +136,9 @@ func (a *App) runHost(argv []string) int {
 		}
 		a.errf("%v", err)
 		return 2
+	}
+	if f.Bool("no-color") {
+		a.printer.SetColor(false)
 	}
 	p := a.printer
 
@@ -127,6 +174,18 @@ func (a *App) runHost(argv []string) int {
 		OutputBuffer:         fileBase.OutputBuffer,
 		MaxFrameSize:         fileBase.MaxFrameSize,
 		AuthMode:             fileBase.AuthMode,
+		Public:               fileBase.Public,
+		TCPAddr:              fileBase.TCPAddr,
+		TunnelToken:          fileBase.TunnelToken,
+		AuthorizedKeys:       fileBase.AuthorizedKeys,
+		HostKeyFile:          fileBase.HostKeyFile,
+		AuditLog:             fileBase.AuditLog,
+		DisableExec:          fileBase.DisableExec,
+		DisableFileOps:       fileBase.DisableFileOps,
+		DisableForward:       fileBase.DisableForward,
+		ReadOnly:             fileBase.ReadOnly,
+		MaxUploadSize:        fileBase.MaxUploadSize,
+		RateLimitPerMin:      fileBase.RateLimitPerMin,
 	}
 	if cfg.Host == "" {
 		cfg.Host = "0.0.0.0"
@@ -161,6 +220,46 @@ func (a *App) runHost(argv []string) int {
 	}
 	if f.Has("per-session-cwd") {
 		cfg.PerSessionCwd = f.Bool("per-session-cwd")
+	}
+	if f.Has("tcp-addr") {
+		cfg.TCPAddr = f.String("tcp-addr", "")
+	}
+	if f.Has("authorized-keys") {
+		cfg.AuthorizedKeys = f.String("authorized-keys", "")
+	}
+	if f.Has("host-key") {
+		cfg.HostKeyFile = f.String("host-key", "")
+	}
+	if f.Has("audit-log") {
+		cfg.AuditLog = f.String("audit-log", "")
+	}
+	if f.Has("disable-exec") {
+		cfg.DisableExec = f.Bool("disable-exec")
+	}
+	if f.Has("disable-fileops") {
+		cfg.DisableFileOps = f.Bool("disable-fileops")
+	}
+	if f.Has("disable-forward") {
+		cfg.DisableForward = f.Bool("disable-forward")
+	}
+	if f.Has("readonly") {
+		cfg.ReadOnly = f.Bool("readonly")
+	}
+	if f.Has("max-upload-size") {
+		n, err := config.ParseSize(f.String("max-upload-size", ""))
+		if err != nil {
+			a.errf("--max-upload-size: %v", err)
+			return 2
+		}
+		cfg.MaxUploadSize = int64(n)
+	}
+	if f.Has("rate-limit") {
+		n, err := f.Int("rate-limit", 0)
+		if err != nil {
+			a.errf("%v", err)
+			return 2
+		}
+		cfg.RateLimitPerMin = n
 	}
 	// Credentials: flag > env > file.
 	if f.Has("password") {
@@ -501,16 +600,21 @@ func (a *App) runConnect(argv []string) int {
 		return 2
 	}
 	target = strings.TrimSuffix(target, "/")
+	resolvedTarget, aliasEntry := resolveTargetWithProfiles(target)
+	target = strings.TrimSuffix(resolvedTarget, "/")
 
 	cfg := &config.ClientConfig{
-		URL:           target,
-		Password:      f.String("password", ""),
-		Token:         f.String("token", ""),
-		CAFile:        f.String("ca", ""),
-		ResumeSession: f.String("session", ""),
-		Cwd:           f.String("cwd", ""),
-		Insecure:      f.Bool("insecure"),
-		Timeout:       15 * time.Second,
+		URL:                   target,
+		Password:              f.String("password", ""),
+		Token:                 f.String("token", ""),
+		CAFile:                f.String("ca", aliasEntry.CAFile),
+		IdentityFile:          f.String("identity", aliasEntry.IdentityFile),
+		StrictHostKeyChecking: f.String("strict-host-key", aliasEntry.StrictHostKeyChecking),
+		RecordFile:            f.String("record", ""),
+		ResumeSession:         f.String("session", ""),
+		Cwd:                   f.String("cwd", aliasEntry.Cwd),
+		Insecure:              f.Bool("insecure"),
+		Timeout:               15 * time.Second,
 	}
 	if cfg.Password == "" {
 		cfg.Password = os.Getenv("HSSH_PASSWORD")
@@ -530,7 +634,7 @@ func (a *App) runConnect(argv []string) int {
 		}
 		cfg.Disconnect = []string{string(seq)}
 	}
-	if v := f.String("term", ""); v != "" {
+	if v := f.String("term", aliasEntry.Term); v != "" {
 		os.Setenv("TERM", v)
 	}
 
@@ -543,6 +647,9 @@ func (a *App) runConnect(argv []string) int {
 	cfg.Host = hostOf(target)
 
 	log := logging.New(a.Err, mustLevel(f.String("log-level", "warn")), os.Getenv("HSSH_LOG_FORMAT") == "json")
+	if f.Bool("no-color") {
+		a.printer.SetColor(false)
+	}
 	if f.Bool("quiet") {
 		log = logging.Discard()
 	}
@@ -556,7 +663,7 @@ func (a *App) runConnect(argv []string) int {
 		a.errf("HSSH needs a real terminal on stdin. It does not emulate one.")
 		return 1
 	}
-	if !term.IsTerminal(int(a.In.Fd())) {
+	if !terminal.IsTerminal(a.In) {
 		a.errf("stdin is not a terminal.")
 		a.errf("HSSH connects to a live PTY and needs an interactive terminal.")
 		return 1
@@ -570,7 +677,21 @@ func (a *App) runConnect(argv []string) int {
 
 	// If the host demands a password and none was supplied, ask for it without
 	// echoing. The check happens after discovery, inside Connect.
-	if err := cl.Connect(); err != nil {
+	connectFn := func() error { return cl.Connect() }
+	if f.Bool("auto-reconnect") {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = client.ReconnectLoop(ctx, netres.DefaultBackoff(), connectFn, func(ev client.ReconnectEvent) {
+			if ev.NetworkChanged {
+				log.Info("network change detected, retrying promptly", logging.F("attempt", ev.Attempt), logging.F("delay", ev.Delay.String()))
+			} else {
+				log.Info("reconnecting", logging.F("attempt", ev.Attempt), logging.F("delay", ev.Delay.String()), logging.F("reason", ev.Err.Error()))
+			}
+		})
+	} else {
+		err = connectFn()
+	}
+	if err != nil {
 		var ce *client.ConnectError
 		if errors.As(err, &ce) {
 			a.errf("")
@@ -650,6 +771,8 @@ func (a *App) runSessions(argv []string) int {
 			p.Field("--password", "password, sent only over https/wss")
 			p.Field("--token", "token, sent only over https/wss")
 			p.Field("--ca", "PEM bundle for server certificate verification")
+			p.Field("--identity / -i", "Ed25519 private key for pubkey auth")
+			p.Field("--strict-host-key", "known_hosts policy: yes, accept-new, or no")
 			p.Field("--insecure", "skip certificate verification (lab use only)")
 			p.Field("--url / --server", "host URL (default http://localhost:8080)")
 			p.Field("--timeout", "connection timeout (default 15s)")
@@ -662,21 +785,34 @@ func (a *App) runSessions(argv []string) int {
 		a.errf("%v", err)
 		return 2
 	}
+	if f.Bool("no-color") {
+		a.printer.SetColor(false)
+	}
 	p := a.printer
 
 	target := f.Arg(0)
 	if target == "" {
-		target = f.String("url", "http://localhost:8080")
+		target = f.String("url", f.String("server", "http://localhost:8080"))
 	}
 	target = strings.TrimSuffix(target, "/")
+	resolvedTarget, aliasEntry := resolveTargetWithProfiles(target)
+	target = strings.TrimSuffix(resolvedTarget, "/")
+
+	timeout, err := f.Duration("timeout", 15*time.Second)
+	if err != nil {
+		a.errf("%v", err)
+		return 2
+	}
 
 	cfg := &config.ClientConfig{
-		URL:      target,
-		Password: f.String("password", ""),
-		Token:    f.String("token", ""),
-		CAFile:   f.String("ca", ""),
-		Insecure: f.Bool("insecure"),
-		Timeout:  15 * time.Second,
+		URL:                   target,
+		Password:              f.String("password", ""),
+		Token:                 f.String("token", ""),
+		CAFile:                f.String("ca", aliasEntry.CAFile),
+		IdentityFile:          f.String("identity", aliasEntry.IdentityFile),
+		StrictHostKeyChecking: f.String("strict-host-key", aliasEntry.StrictHostKeyChecking),
+		Insecure:              f.Bool("insecure"),
+		Timeout:               timeout,
 	}
 	if cfg.Password == "" {
 		cfg.Password = os.Getenv("HSSH_PASSWORD")
@@ -831,11 +967,20 @@ func (a *App) printHelp() {
 	p.Blank()
 
 	p.Section("Usage")
-	p.Command("hssh host", "--port=8080 [options]")
+	p.Command("hssh host", "--port=8080 [options]  (alias: serve)")
 	p.Command("hssh connect", "http://server:8080 [--password=...]")
-	p.Command("hssh sessions", "")
-	p.Command("hssh token", "generate a strong authentication token")
-	p.Command("hssh version", "")
+	p.Command("hssh sessions", "<target>")
+	p.Command("hssh kill", "<target> <session-id>")
+	p.Command("hssh info / diag", "<target>")
+	p.Command("hssh rpc", "<target> <method> [json-params]")
+	p.Command("hssh exec", "<target> <command...>")
+	p.Command("hssh cp [-r]", "<src> <dst>  (target:path)")
+	p.Command("hssh ls / stat / mkdir / rm / mv", "<target> <path...>")
+	p.Command("hssh get / put / sync / sftp", "<target> ...")
+	p.Command("hssh forward", "<target> [-L spec] [-R spec] [-D addr]")
+	p.Command("hssh keygen / known-hosts / config / profile", "")
+	p.Command("hssh audit-verify / replay-verify", "[file]")
+	p.Command("hssh token / version / help", "")
 	p.Blank()
 
 	p.Section("Examples")
@@ -861,6 +1006,14 @@ func (a *App) printHelp() {
 	p.Field("--output-buffer", "per-session output queue ceiling, e.g. 4M")
 	p.Field("--allow-unauthenticated", "skip the no-auth confirmation prompt")
 	p.Field("--allow-resume", "let clients reattach with --session=<id>")
+	p.Field("--tcp-addr", "optional native framed TCP/TLS listener address")
+	p.Field("--authorized-keys", "Ed25519 authorized_keys file (default ~/.hssh/authorized_keys)")
+	p.Field("--host-key", "Ed25519 host key file (default ~/.hssh/host_ed25519_key)")
+	p.Field("--audit-log", "tamper-evident audit JSONL file (default ~/.hssh/audit.jsonl)")
+	p.Field("--readonly", "read-only mode (blocks shell, exec, file writes, forward, kill)")
+	p.Field("--disable-exec / --disable-fileops / --disable-forward", "disable optional subsystems")
+	p.Field("--max-upload-size", "max single-file upload/download size, e.g. 64M")
+	p.Field("--rate-limit", "per-IP connection rate limit per minute (0 = disabled)")
 	p.Field("--public", "public tunnel: local|cloudflare|ngrok|localtunnel|bore|zrok (default local)")
 	p.Field("--tunnel-token", "API token for providers that need one (or HSSH_TUNNEL_TOKEN)")
 	p.Field("--log-level", "debug, info, warn, error, off (default info)")
@@ -873,6 +1026,10 @@ func (a *App) printHelp() {
 	p.Field("--password", "password to send over the encrypted channel")
 	p.Field("--token", "token to send over the encrypted channel")
 	p.Field("--ca", "PEM bundle used to verify the server certificate")
+	p.Field("--identity / -i", "Ed25519 private key for pubkey auth (default ~/.hssh/id_ed25519)")
+	p.Field("--strict-host-key", "known_hosts policy: yes, accept-new, or no")
+	p.Field("--record", "record session to asciinema v2 JSONL with SHA-256 footer")
+	p.Field("--auto-reconnect", "retry connection with exponential backoff and network detection")
 	p.Field("--insecure", "skip certificate verification (lab use only)")
 	p.Field("--disconnect-key", "escape sequence that ends the session (default Ctrl+] and ~.)")
 	p.Field("--timeout", "connection timeout (default 15s)")
@@ -890,6 +1047,7 @@ func (a *App) printHelp() {
 	p.Field("Ctrl+C / Ctrl+D", "sent to the remote shell, not to the local client")
 	p.Field("Ctrl+]", "disconnect cleanly")
 	p.Field("~.", "disconnect, typed at the start of a line")
+	p.Field("~? / ~# / ~^Z / ~~", "help, list forwards, suspend notice, literal ~")
 	p.Field("resize", "sent to the server automatically, for vim, top and less")
 	p.Blank()
 
@@ -926,6 +1084,14 @@ func (a *App) printHostHelp() {
 	p.Field("--tls-key", "PEM private key for HTTPS/WSS")
 	p.Field("--per-session-cwd", "isolate each session's working directory")
 	p.Field("--allow-resume", "let a client reattach with --session=<id>")
+	p.Field("--tcp-addr", "optional native framed TCP/TLS listener address")
+	p.Field("--authorized-keys", "Ed25519 authorized_keys file (default ~/.hssh/authorized_keys)")
+	p.Field("--host-key", "Ed25519 host key file (default ~/.hssh/host_ed25519_key)")
+	p.Field("--audit-log", "tamper-evident audit JSONL file (default ~/.hssh/audit.jsonl)")
+	p.Field("--readonly", "read-only mode (blocks shell, exec, file writes, forward, kill)")
+	p.Field("--disable-exec / --disable-fileops / --disable-forward", "disable optional subsystems")
+	p.Field("--max-upload-size", "max single-file upload/download size, e.g. 64M")
+	p.Field("--rate-limit", "per-IP connection rate limit per minute (0 = disabled)")
 	p.Field("--public", "public tunnel: local|cloudflare|ngrok|localtunnel|bore|zrok (default local)")
 	p.Field("--tunnel-token", "API token for providers that need one")
 	p.Field("--idle-timeout", "close sessions with no input, e.g. 30m")
@@ -952,6 +1118,10 @@ func (a *App) printConnectHelp() {
 	p.Field("--password", "password, sent only over https/wss")
 	p.Field("--token", "token, sent only over https/wss")
 	p.Field("--ca", "PEM bundle for server certificate verification")
+	p.Field("--identity / -i", "Ed25519 private key for pubkey auth (default ~/.hssh/id_ed25519)")
+	p.Field("--strict-host-key", "known_hosts policy: yes, accept-new, or no")
+	p.Field("--record", "record session to asciinema v2 JSONL with SHA-256 footer")
+	p.Field("--auto-reconnect", "retry connection with exponential backoff and network detection")
 	p.Field("--insecure", "skip certificate verification (lab use only)")
 	p.Field("--disconnect-key", "escape sequence that disconnects (default Ctrl+] and ~.)")
 	p.Field("--timeout", "connection timeout (default 15s)")

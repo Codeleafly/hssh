@@ -32,6 +32,10 @@ func mergeJSONFile(path string, out any) error {
 		"idle_timeout": true, "session_timeout": true, "heartbeat": true,
 		"public": true, "tunnel": true,
 		"tunnel_token": true, "public_token": true,
+		"tcp_addr": true,
+		"authorized_keys": true, "host_key": true, "audit_log": true,
+		"disable_exec": true, "disable_fileops": true, "disable_forward": true,
+		"readonly": true, "max_upload_size": true, "rate_limit": true,
 	}
 	for k := range m {
 		if !allowed[k] {
@@ -108,6 +112,42 @@ func mergeJSONFile(path string, out any) error {
 		out.(*HostConfig).TunnelToken, _ = v.(string)
 	} else if v, ok := m["public_token"]; ok {
 		out.(*HostConfig).TunnelToken, _ = v.(string)
+	}
+	if v, ok := m["tcp_addr"]; ok {
+		out.(*HostConfig).TCPAddr, _ = v.(string)
+	}
+	if v, ok := m["authorized_keys"]; ok {
+		out.(*HostConfig).AuthorizedKeys, _ = v.(string)
+	}
+	if v, ok := m["host_key"]; ok {
+		out.(*HostConfig).HostKeyFile, _ = v.(string)
+	}
+	if v, ok := m["audit_log"]; ok {
+		out.(*HostConfig).AuditLog, _ = v.(string)
+	}
+	if v, ok := m["disable_exec"]; ok {
+		out.(*HostConfig).DisableExec, _ = v.(bool)
+	}
+	if v, ok := m["disable_fileops"]; ok {
+		out.(*HostConfig).DisableFileOps, _ = v.(bool)
+	}
+	if v, ok := m["disable_forward"]; ok {
+		out.(*HostConfig).DisableForward, _ = v.(bool)
+	}
+	if v, ok := m["readonly"]; ok {
+		out.(*HostConfig).ReadOnly, _ = v.(bool)
+	}
+	if v, ok := m["max_upload_size"]; ok {
+		if n, err := ParseSize(fmt.Sprint(v)); err == nil {
+			out.(*HostConfig).MaxUploadSize = int64(n)
+		} else {
+			return fmt.Errorf("config: max_upload_size: %w", err)
+		}
+	}
+	if v, ok := m["rate_limit"]; ok {
+		if n, ok := v.(float64); ok {
+			out.(*HostConfig).RateLimitPerMin = int(n)
+		}
 	}
 	for key, dst := range map[string]*time.Duration{
 		"idle_timeout":    &out.(*HostConfig).IdleTimeout,

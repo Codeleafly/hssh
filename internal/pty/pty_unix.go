@@ -1,4 +1,4 @@
-//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly || solaris || aix
+//go:build linux || android || darwin || freebsd || netbsd || openbsd
 
 package pty
 
@@ -8,11 +8,43 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
-
-	"github.com/creack/pty"
+	"unsafe"
 )
 
 const supported = true
+
+// unixWinsize matches struct winsize in <sys/ioctl.h> (note: rows precedes cols).
+type unixWinsize struct {
+	Rows uint16
+	Cols uint16
+	X    uint16
+	Y    uint16
+}
+
+// OpenPair allocates a raw master/slave PTY pair on Unix without external libraries.
+func OpenPair() (master, slave *os.File, err error) {
+	return openPair()
+}
+
+// SetWinsize applies a TIOCSWINSZ ioctl to the given PTY file descriptor.
+func SetWinsize(f *os.File, ws Winsize) error {
+	uws := unixWinsize{
+		Rows: ws.Rows,
+		Cols: ws.Cols,
+		X:    ws.X,
+		Y:    ws.Y,
+	}
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		f.Fd(),
+		uintptr(syscall.TIOCSWINSZ),
+		uintptr(unsafe.Pointer(&uws)),
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
 
 // unixPTY owns the master side of a Unix PTY pair plus the child process.
 type unixPTY struct {
@@ -43,22 +75,39 @@ func openPlatform(opts OpenOptions) (PTY, error) {
 		return nil, errors.New("pty: no shell executable found")
 	}
 
-	cmd := exec.Command(bin, opts.Args...)
-	// Env and Dir must be set before StartWithSize, which forks the child.
-	cmd.Env = opts.mergeEnv()
-	cmd.Dir = opts.Dir
-
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{
-		Cols: opts.Winsize.Cols,
-		Rows: opts.Winsize.Rows,
-		X:    opts.Winsize.X,
-		Y:    opts.Winsize.Y,
-	})
+	master, slave, err := openPair()
 	if err != nil {
 		return nil, err
 	}
-	// A PTY has no use for the extra pipes exec.Cmd would create; the slave is
-	// stdin/stdout/stderr already. Keep stdin nil so a reader cannot deadlock.
+
+	if opts.Winsize.Cols > 0 || opts.Winsize.Rows > 0 {
+		if err := SetWinsize(master, opts.Winsize); err != nil {
+			_ = slave.Close()
+			_ = master.Close()
+			return nil, err
+		}
+	}
+
+	cmd := exec.Command(bin, opts.Args...)
+	cmd.Env = opts.mergeEnv()
+	cmd.Dir = opts.Dir
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+		Ctty:    0,
+	}
+
+	err = cmd.Start()
+	// Always drop parent's handle to the slave fd so EOF/SIGHUP works properly
+	// when the child exits.
+	_ = slave.Close()
+	if err != nil {
+		_ = master.Close()
+		return nil, err
+	}
 	return &unixPTY{master: master, cmd: cmd}, nil
 }
 
@@ -74,12 +123,7 @@ func (p *unixPTY) Resize(ws Winsize) error {
 	if closed {
 		return ErrClosed
 	}
-	return pty.Setsize(p.master, &pty.Winsize{
-		Cols: ws.Cols,
-		Rows: ws.Rows,
-		X:    ws.X,
-		Y:    ws.Y,
-	})
+	return SetWinsize(p.master, ws)
 }
 
 func (p *unixPTY) Pid() int {

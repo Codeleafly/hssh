@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -12,8 +14,10 @@ import (
 
 	"github.com/hssh/hssh/internal/auth"
 	"github.com/hssh/hssh/internal/config"
+	"github.com/hssh/hssh/internal/hostkey"
 	"github.com/hssh/hssh/internal/logging"
 	"github.com/hssh/hssh/internal/protocol"
+	"github.com/hssh/hssh/internal/rbac"
 	"github.com/hssh/hssh/internal/sessions"
 	"github.com/hssh/hssh/internal/shell"
 	"github.com/hssh/hssh/internal/terminal"
@@ -43,25 +47,27 @@ func (h *Host) runSession(conn *wsx.Conn, r *http.Request) error {
 	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
 
 	// ---- Step 1: protocol negotiation ------------------------------------
-	if _, err := h.exchangeHello(conn, log); err != nil {
+	hello, err := h.exchangeHello(conn, log)
+	if err != nil {
 		return err
 	}
 
 	// ---- Step 2: authentication negotiation ------------------------------
 	secure := conn.IsTLS()
-	resume, err := h.exchangeAuth(conn, log, secure)
+	resume, authMethod, err := h.exchangeAuth(conn, hello, log, secure, remote)
 	if err != nil {
 		if errors.Is(err, errInvalidSessionID) {
 			_ = h.sendError(conn, protocol.ErrCodeProtocol, err.Error())
 			conn.CloseWith(wsxClosePolicyViolation, "invalid session id")
 			return err
 		}
+		h.limiter.Penalize(remote, 3)
 		_ = h.sendError(conn, protocol.ErrCodeAuth, err.Error())
 		conn.CloseWith(wsxClosePolicyViolation, "authentication failed")
 		return err
 	}
 	log.Info("authenticated",
-		logging.F("method", h.verifier.Challenge()),
+		logging.F("method", authMethod),
 		logging.F("transport", transportName(secure)))
 
 	// ---- Step 2b: resume an existing session, if asked --------------------
@@ -120,8 +126,11 @@ func (h *Host) runSession(conn *wsx.Conn, r *http.Request) error {
 		slog.Info("client disconnected")
 	}()
 
-	// ---- Step 4: terminal start, or a session-table query ----------------
-	start, err := h.readTerminalStart(conn, sess, slog)
+	// ---- Step 4: terminal start, session-table query, or extension op ----
+	start, extHandled, err := h.readTerminalStartOrExt(conn, sess, slog)
+	if extHandled {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -192,9 +201,40 @@ func (h *Host) exchangeHello(conn *wsx.Conn, log *logging.Logger) (*protocol.Hel
 	return &hello, nil
 }
 
+func hasFeature(hello *protocol.HelloMsg, feat string) bool {
+	if hello == nil {
+		return false
+	}
+	for _, f := range hello.Features {
+		if f == feat {
+			return true
+		}
+	}
+	return false
+}
+
 // exchangeAuth performs the credential exchange and returns the session id the
-// client asked to resume, if any.
-func (h *Host) exchangeAuth(conn *wsx.Conn, log *logging.Logger, secure bool) (*resumeRequest, error) {
+// client asked to resume, if any, along with the authenticated method name.
+func (h *Host) exchangeAuth(conn *wsx.Conn, hello *protocol.HelloMsg, log *logging.Logger, secure bool, actor string) (*resumeRequest, string, error) {
+	var nonce []byte
+	if h.hostKey != nil && (hasFeature(hello, protocol.FeatureHostKey) || hasFeature(hello, protocol.FeaturePubKey)) {
+		nonce = make([]byte, 32)
+		_, _ = rand.Read(nonce)
+		methods := []string{h.verifier.Challenge()}
+		if _, err := os.Stat(h.authorizedKeysPath()); err == nil {
+			methods = append(methods, "pubkey")
+		}
+		if err := h.sendControl(conn, &protocol.AuthChallengeMsg{
+			Type:            "auth_challenge",
+			HostKey:         hostkey.FormatPublicKey(h.hostKey.Public, ""),
+			HostFingerprint: hostkey.Fingerprint(h.hostKey.Public),
+			Nonce:           base64.StdEncoding.EncodeToString(nonce),
+			Methods:         methods,
+		}); err != nil {
+			return nil, "", err
+		}
+	}
+
 	// Tell the client which method to use before it sends anything.
 	if err := h.sendControl(conn, &protocol.AuthResultMsg{
 		Type:     "auth_result",
@@ -202,33 +242,58 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, log *logging.Logger, secure bool) (*
 		Error:    "authentication required: " + h.verifier.Challenge(),
 		Protocol: protocol.Version,
 	}); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	frame, err := h.readFrame(conn)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if frame.Op != protocol.MessageAuth {
 		_ = h.sendError(conn, protocol.ErrCodeProtocol, "expected an auth message")
-		return nil, fmt.Errorf("%w: got %s", protocol.ErrBadJSON, frame.Op)
+		return nil, "", fmt.Errorf("%w: got %s", protocol.ErrBadJSON, frame.Op)
 	}
 	var msg protocol.AuthMsg
 	if err := protocol.DecodeControl(frame, &msg); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	cred := auth.Credential{
-		Method:   auth.SafeMethodName(msg.Method),
-		Password: msg.Password,
-		Token:    msg.Token,
+	method := auth.SafeMethodName(msg.Method)
+	if method == "pubkey" {
+		if len(nonce) == 0 {
+			return nil, "", auth.ErrFailed
+		}
+		pub, _, err := hostkey.ParsePublicKey(msg.PublicKey)
+		if err != nil {
+			return nil, "", auth.ErrFailed
+		}
+		sig, err := base64.StdEncoding.DecodeString(msg.Signature)
+		if err != nil || !hostkey.Verify(pub, nonce, sig) {
+			log.Warn("pubkey signature verification failed")
+			h.recordAudit("auth", actor, "pubkey", false)
+			return nil, "", auth.ErrFailed
+		}
+		authorized, err := hostkey.LoadAuthorizedKeys(h.authorizedKeysPath())
+		if err != nil || !hostkey.IsAuthorized(pub, authorized) {
+			log.Warn("pubkey not in authorized_keys")
+			h.recordAudit("auth", actor, "pubkey", false)
+			return nil, "", auth.ErrFailed
+		}
+	} else {
+		cred := auth.Credential{
+			Method:   method,
+			Password: msg.Password,
+			Token:    msg.Token,
+		}
+		if err := h.verifier.Authenticate(cred, secure); err != nil {
+			// The message is generic on purpose: a client must not be able to tell
+			// "wrong password" from "wrong username" from "unknown method".
+			log.Warn("authentication failed", logging.F("method", cred.Method))
+			h.recordAudit("auth", actor, cred.Method, false)
+			return nil, "", auth.ErrFailed
+		}
 	}
-	if err := h.verifier.Authenticate(cred, secure); err != nil {
-		// The message is generic on purpose: a client must not be able to tell
-		// "wrong password" from "wrong username" from "unknown method".
-		log.Warn("authentication failed", logging.F("method", cred.Method))
-		return nil, auth.ErrFailed
-	}
+	h.recordAudit("auth", actor, method, true)
 
 	// Drop the credential as soon as it is no longer needed.
 	msg.Password, msg.Token = "", ""
@@ -238,7 +303,7 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, log *logging.Logger, secure bool) (*
 		OK:       true,
 		Protocol: protocol.Version,
 	}); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// Only a 128-bit id of the right shape is even considered for a resume.
 	// A non-empty but malformed id is a client bug: fail fast with a friendly
@@ -246,11 +311,11 @@ func (h *Host) exchangeAuth(conn *wsx.Conn, log *logging.Logger, secure bool) (*
 	// waiting for terminal_start (which caused a 15s i/o timeout).
 	if id := msg.Resume; id != "" {
 		if !validSessionID(id) {
-			return nil, fmt.Errorf("%w: %q", errInvalidSessionID, id)
+			return nil, "", fmt.Errorf("%w: %q", errInvalidSessionID, id)
 		}
-		return &resumeRequest{SessionID: id}, nil
+		return &resumeRequest{SessionID: id}, method, nil
 	}
-	return nil, nil
+	return nil, method, nil
 }
 
 // validSessionID rejects anything that is not exactly 32 lowercase hex
@@ -273,25 +338,40 @@ func validSessionID(id string) bool {
 // A client that only wants to inspect the host (the `hssh sessions` command)
 // sends sessions_request instead. That is answered and the connection is then
 // closed, so an introspection client never allocates a PTY.
-func (h *Host) readTerminalStart(conn *wsx.Conn, sess *sessions.Session, log *logging.Logger) (*protocol.TerminalStartMsg, error) {
+func (h *Host) readTerminalStartOrExt(conn *wsx.Conn, sess *sessions.Session, log *logging.Logger) (*protocol.TerminalStartMsg, bool, error) {
 	frame, err := h.readFrame(conn)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if frame.Op == protocol.MessageSessionsRequest {
 		if err := h.sendControl(conn, h.sessionListMsg(sess.ID())); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		conn.CloseWith(wsxCloseNormal, "session table delivered")
-		return nil, errClientGone
+		return nil, false, errClientGone
+	}
+	if frame.Op == protocol.MessageExecRequest ||
+		frame.Op == protocol.MessageFileRequest ||
+		frame.Op == protocol.MessageFwdOpen ||
+		frame.Op == protocol.MessageRPCRequest {
+		err := h.serveExtensionSession(conn, frame, log)
+		if errors.Is(err, errExtHandled) {
+			return nil, true, nil
+		}
+		return nil, true, err
 	}
 	if frame.Op != protocol.MessageTerminalStart {
 		_ = h.sendError(conn, protocol.ErrCodeProtocol, "expected a terminal_start message")
-		return nil, fmt.Errorf("%w: got %s", protocol.ErrBadJSON, frame.Op)
+		return nil, false, fmt.Errorf("%w: got %s", protocol.ErrBadJSON, frame.Op)
+	}
+	if err := h.rbac.Check(h.activeRole(), rbac.PermShell); err != nil {
+		_ = h.sendError(conn, protocol.ErrCodeAuth, "interactive shell disabled in read-only mode")
+		conn.CloseWith(wsxClosePolicyViolation, "read-only mode")
+		return nil, false, err
 	}
 	var msg protocol.TerminalStartMsg
 	if err := protocol.DecodeControl(frame, &msg); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if msg.Cols <= 0 || msg.Rows <= 0 {
 		msg.Cols, msg.Rows = 80, 24
@@ -302,7 +382,7 @@ func (h *Host) readTerminalStart(conn *wsx.Conn, sess *sessions.Session, log *lo
 	if msg.Rows > 1000 {
 		msg.Rows = 1000
 	}
-	return &msg, nil
+	return &msg, false, nil
 }
 
 // startPTY allocates the PTY and launches the real shell.
